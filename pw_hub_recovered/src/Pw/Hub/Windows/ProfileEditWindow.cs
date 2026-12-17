@@ -164,7 +164,7 @@ public class ProfileEditWindow : Window, IComponentConnector
 	{
 		try
 		{
-			if (new LoginRegisterWindow(skipAutoLogin: true)
+			if (new LoginRegisterWindow()
 			{
 				Owner = this
 			}.ShowDialog() == true)

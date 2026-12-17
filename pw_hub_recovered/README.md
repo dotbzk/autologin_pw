@@ -77,8 +77,22 @@ WebView2 process failure and replaces the invalid control while retaining the
 active profile and allowed page. It records structured failure and recovery
 diagnostics in the normal JSONL log, including the process kind, reason, exit
 code, Runtime version and crash-report directory, without account data or URLs.
-Existing JSON cookie files are used
-only to initialize a new persistent profile and remain available as a backup.
+
+The Hub opens directly into the local workspace. It remembers the last selected
+PW account for the Windows user and reopens it if it still exists in the local
+database. If several older module profiles have saved selections, select the
+desired account once. PW Online can still require a fresh sign-in when a website
+session expires.
+
+Opening the module library checks the saved module token and prompts for login
+only when needed. Canceling leaves the local workspace open. Module sync, update
+checks and module profile features become available after library sign-in.
+
+The Hub reads the account's cookie backup before the first website request.
+It seeds empty profiles and can restore missing session cookies for a known
+account when WebView2 has retained only persistent cookies. Existing cookies
+take precedence. After a verified website login, the Hub saves the PW cookie
+snapshot using an atomic file replacement.
 
 The browser extension in `../pw_hub_browser_extension` can transfer an authorized
 PW Online session between Chrome or Edge and the selected PW Hub account.

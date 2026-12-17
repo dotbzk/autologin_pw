@@ -528,21 +528,7 @@ public class WebCoreBrowser : IBrowser
 			{
 			}
 			await _host.PreloadAsync(newWv);
-			try
-			{
-				await newWv.EnsureCoreWebView2Async();
-			}
-			catch
-			{
-			}
-			try
-			{
-				newWv.DefaultBackgroundColor = Color.FromArgb(255, 30, 30, 30);
-			}
-			catch
-			{
-			}
-			newWv.Source = previousUri;
+			await newWv.EnsureCoreWebView2Async();
 			_webView = newWv;
 			_activeMode = effMode;
 			_userDataDir = ((effMode == BrowserSessionIsolationMode.SeparateProfile) ? newDir : null);
@@ -555,43 +541,15 @@ public class WebCoreBrowser : IBrowser
 			catch
 			{
 			}
-			bool finalized = false;
-			try
+			await _host.FinalizeSwapAsync(newWv);
+			// AccountManager restores the selected profile before its first request.
+			if (!_profileIsPersistent)
 			{
-				newWv.CoreWebView2.NavigationStarting += delegate
-				{
-					EnsureFinalize();
-				};
+				newWv.Source = previousUri;
 			}
-			catch
-			{
-				EnsureFinalize();
-			}
-			Task.Run(async delegate
-			{
-				await Task.Delay(500);
-				EnsureFinalize();
-			});
 			if (!oldProfileIsPersistent && !string.IsNullOrWhiteSpace(oldDir))
 			{
-				TryDeleteDirWithRetries(oldDir);
-			}
-			void EnsureFinalize()
-			{
-				if (!finalized)
-				{
-					finalized = true;
-					OnUiAsync(async delegate
-					{
-						try
-						{
-							await _host.FinalizeSwapAsync(newWv);
-						}
-						catch
-						{
-						}
-					});
-				}
+				_ = TryDeleteDirWithRetries(oldDir);
 			}
 		});
 	}

@@ -14,7 +14,7 @@ public class LoginRegisterWindow : Window, IComponentConnector
 {
 	private readonly ModulesApiClient _api;
 
-	private readonly bool _skipAutoLogin;
+	private bool _submitting;
 
 	internal TextBox UsernameText;
 
@@ -28,83 +28,58 @@ public class LoginRegisterWindow : Window, IComponentConnector
 
 	private bool _contentLoaded;
 
-	public LoginRegisterWindow(bool skipAutoLogin = false)
+	public LoginRegisterWindow()
 	{
 		InitializeComponent();
+		Title = "Вход в библиотеку модулей";
 		_api = new ModulesApiClient();
-		_skipAutoLogin = skipAutoLogin;
-		base.Loaded += async delegate
-		{
-			await TryAutoLoginAsync();
-		};
-	}
-
-	private async Task TryAutoLoginAsync()
-	{
-		if (_skipAutoLogin)
-		{
-			return;
-		}
-		try
-		{
-			if (!string.IsNullOrWhiteSpace(AuthState.Token) && await _api.MeAsync() != null)
-			{
-				base.DialogResult = true;
-				Close();
-			}
-		}
-		catch
-		{
-		}
 	}
 
 	private async void RegisterClick(object sender, RoutedEventArgs e)
 	{
-		try
-		{
-			string username = UsernameText.Text?.Trim() ?? string.Empty;
-			string password = PasswordBox.Password ?? string.Empty;
-			if (await _api.RegisterAsync(username, password) == null)
-			{
-				ErrorText.Text = "Регистрация не удалась";
-				ErrorBorder.Visibility = Visibility.Visible;
-				return;
-			}
-			ErrorBorder.Visibility = Visibility.Collapsed;
-			bool valueOrDefault = RememberCheck.IsChecked == true;
-			AuthState.Set(_api.Token, _api.CurrentUser, valueOrDefault);
-			base.DialogResult = true;
-			Close();
-		}
-		catch (Exception ex)
-		{
-			ErrorText.Text = ex.Message;
-			ErrorBorder.Visibility = Visibility.Visible;
-		}
+		await SubmitAsync(register: true);
 	}
 
 	private async void LoginClick(object sender, RoutedEventArgs e)
 	{
+		await SubmitAsync(register: false);
+	}
+
+	private async Task SubmitAsync(bool register)
+	{
+		if (_submitting)
+		{
+			return;
+		}
+		_submitting = true;
 		try
 		{
 			string username = UsernameText.Text?.Trim() ?? string.Empty;
 			string password = PasswordBox.Password ?? string.Empty;
-			if (await _api.LoginAsync(username, password) == null)
+			AuthResponse response = register
+				? await _api.RegisterAsync(username, password)
+				: await _api.LoginAsync(username, password);
+			if (!IsVisible)
 			{
-				ErrorText.Text = "Вход не удался";
+				return;
+			}
+			if (string.IsNullOrWhiteSpace(response?.Token) || string.IsNullOrWhiteSpace(response.UserId))
+			{
+				ErrorText.Text = register ? "Регистрация не удалась" : "Вход не удался";
 				ErrorBorder.Visibility = Visibility.Visible;
 				return;
 			}
-			ErrorBorder.Visibility = Visibility.Collapsed;
-			bool valueOrDefault = RememberCheck.IsChecked == true;
-			AuthState.Set(_api.Token, _api.CurrentUser, valueOrDefault);
-			base.DialogResult = true;
-			Close();
+			AuthState.Set(_api.Token, _api.CurrentUser, RememberCheck.IsChecked == true);
+			DialogResult = true;
 		}
 		catch (Exception ex)
 		{
 			ErrorText.Text = ex.Message;
 			ErrorBorder.Visibility = Visibility.Visible;
+		}
+		finally
+		{
+			_submitting = false;
 		}
 	}
 

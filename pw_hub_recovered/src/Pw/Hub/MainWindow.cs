@@ -41,10 +41,6 @@ public class MainWindow : Window, IComponentConnector
 
 	private List<ModuleDefinition> _modules = new List<ModuleDefinition>();
 
-	private readonly ModulesApiClient _modulesApi = new ModulesApiClient();
-
-	private readonly IModulesSyncService _modulesSync = (App.Services.GetService(typeof(IModulesSyncService)) as IModulesSyncService) ?? new ModulesSyncService();
-
 	private readonly ILuaExecutionService _luaExec = (App.Services.GetService(typeof(ILuaExecutionService)) as ILuaExecutionService) ?? new LuaExecutionService();
 
 	private readonly ICharactersLoadService _charsLoad = (App.Services.GetService(typeof(ICharactersLoadService)) as ICharactersLoadService) ?? new CharactersLoadService();
@@ -274,13 +270,12 @@ public class MainWindow : Window, IComponentConnector
 			try
 			{
 				LoadModules();
-			}
-			catch
-			{
-			}
-			try
-			{
-				await SyncInstalledModulesAsync();
+				string lastId = AuthState.ReadLastAccount();
+				if (lastId != null && NavigationTree.SelectedItem == null)
+				{
+					Account last = _vm.Squads.SelectMany(s => s.Accounts).FirstOrDefault(a => a.Id == lastId);
+					await SelectInNavigationTreeAsync(last);
+				}
 			}
 			catch
 			{
@@ -394,61 +389,9 @@ public class MainWindow : Window, IComponentConnector
 		return null;
 	}
 
-	private async Task SyncInstalledModulesAsync()
-	{
-		try
-		{
-			if (await _modulesSync.SyncInstalledAsync())
-			{
-				try
-				{
-					LoadModules();
-					return;
-				}
-				catch
-				{
-					return;
-				}
-			}
-		}
-		catch
-		{
-		}
-	}
-
-	private void InstallModuleLocally(ModuleDto module)
-	{
-		try
-		{
-			_modulesSync.InstallModuleLocally(module);
-		}
-		catch
-		{
-		}
-	}
-
-	private void RemoveModuleLocally(Guid id)
-	{
-		try
-		{
-			_modulesSync.RemoveModuleLocally(id);
-		}
-		catch
-		{
-		}
-	}
-
 	private void OpenProfile_Click(object sender, RoutedEventArgs e)
 	{
-		try
-		{
-			ProfileEditWindow profileEditWindow = new ProfileEditWindow();
-			profileEditWindow.Owner = this;
-			profileEditWindow.ShowDialog();
-		}
-		catch
-		{
-		}
+		_vm.OpenProfileCommand.Execute(null);
 	}
 
 	private void OnCurrentAccountChanged(Account account)
@@ -630,6 +573,10 @@ public class MainWindow : Window, IComponentConnector
 				if (AccountPage.AccountManager.CurrentAccount?.Id != account.Id)
 				{
 					await AccountPage.AccountManager.ChangeAccountAsync(account.Id);
+					if (AccountPage.AccountManager.CurrentAccount?.Id == account.Id)
+					{
+						AuthState.RememberAccount(account.Id);
+					}
 				}
 			}
 			else if (NavigationTree.SelectedItem is Squad item && NavigationTree.ItemContainerGenerator.ContainerFromItem(item) is TreeViewItem treeViewItem)
@@ -857,25 +804,7 @@ public class MainWindow : Window, IComponentConnector
 
 	private void OpenModulesLibrary_Click(object sender, RoutedEventArgs e)
 	{
-		try
-		{
-			ModulesLibraryWindow modulesLibraryWindow = new ModulesLibraryWindow();
-			modulesLibraryWindow.Owner = this;
-			modulesLibraryWindow.Show();
-			try
-			{
-				if (_vm.IsUpdatesPopupOpen)
-				{
-					_vm.IsUpdatesPopupOpen = false;
-				}
-			}
-			catch
-			{
-			}
-		}
-		catch
-		{
-		}
+		_vm.OpenModulesLibraryCommand.Execute(null);
 	}
 
 	private async void OnLoadCharactersClick(object sender, RoutedEventArgs e)

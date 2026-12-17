@@ -280,9 +280,9 @@ public class ModulesLibraryViewModel : INotifyPropertyChanged
 	{
 		try
 		{
-			if (_api.CurrentUser == null)
+			if (await _modulesSync.SyncInstalledAsync())
 			{
-				await _api.MeAsync();
+				TryRefreshOwnerModules();
 			}
 			IsDeveloper = _api.CurrentUser?.Developer ?? false;
 		}

@@ -10,12 +10,9 @@ public class UpdatesCheckService : IUpdatesCheckService
 {
 	private readonly ModuleService _moduleService;
 
-	private readonly ModulesApiClient _modulesApiClient;
-
 	public UpdatesCheckService()
 	{
 		_moduleService = new ModuleService();
-		_modulesApiClient = new ModulesApiClient();
 	}
 
 	public async Task<List<string>> GetUpdatesAsync()
@@ -28,7 +25,7 @@ public class UpdatesCheckService : IUpdatesCheckService
 			{
 				return result;
 			}
-			List<ModuleDto> source = (await _modulesApiClient.SearchAsync(null, null, null, null, 1, 100))?.Items ?? new List<ModuleDto>();
+			List<ModuleDto> source = (await new ModulesApiClient().SearchAsync(null, null, null, null, 1, 100))?.Items ?? new List<ModuleDto>();
 			foreach (ModuleDefinition item in locals)
 			{
 				if (Guid.TryParse(item.Id, out var id))

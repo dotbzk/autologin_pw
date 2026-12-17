@@ -1159,7 +1159,7 @@ public class LuaIntegration
 		try
 		{
 			string text2 = (text ?? string.Empty).Trim();
-			if (text2.Length == 0)
+			if (text2.Length == 0 || !AuthState.IsSignedIn)
 			{
 				CallLuaVoid(callback, false);
 				return;

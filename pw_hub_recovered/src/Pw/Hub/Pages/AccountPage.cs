@@ -135,11 +135,12 @@ public class AccountPage : UserControl, IWebViewHost, INotifyPropertyChanged, IC
 	{
 		InitializeComponent();
 		base.DataContext = this;
-		Wv.Source = new Uri("https://pwonline.ru");
+		Wv.CreationProperties = new CoreWebView2CreationProperties { IsInPrivateModeEnabled = true };
 		Wv.NavigationCompleted += WvOnNavigationCompleted;
 		Wv.NavigationStarting += WvOnNavigationStarting;
 		Browser = new WebCoreBrowser(this, BrowserSessionIsolationMode.InPrivate);
 		AccountManager = new AccountManager(Browser);
+		Wv.Source = new Uri("https://pwonline.ru");
 		try
 		{
 			UpdateNavUi();
@@ -650,7 +651,6 @@ public class AccountPage : UserControl, IWebViewHost, INotifyPropertyChanged, IC
 		catch
 		{
 		}
-		Browser.SetCookieAsync(Array.Empty<Cookie>());
 	}
 
 	private async void Wv_OnNavigationCompleted(object sender, CoreWebView2NavigationCompletedEventArgs e)
@@ -662,40 +662,55 @@ public class AccountPage : UserControl, IWebViewHost, INotifyPropertyChanged, IC
 		catch
 		{
 		}
-		if (AccountManager.CurrentAccount == null || !(await Browser.WaitForElementExistsAsync(".auth_h > h2 > a > strong", 500)))
+		Account account = AccountManager.CurrentAccount;
+		if (account == null || !e.IsSuccess || !ReferenceEquals(sender, Wv))
 		{
 			return;
 		}
-		string text = await Browser.ExecuteScriptAsync("document.querySelector(\"div.user_photo > span > a > img\").src");
-		if (string.IsNullOrEmpty(text) || text.Contains("null"))
-		{
-			return;
-		}
-		string text2 = text.Trim('"');
-		bool flag = false;
-		if (text2 != AccountManager.CurrentAccount.ImageSource)
-		{
-			AccountManager.CurrentAccount.ImageSource = text2;
-			flag = true;
-		}
-		if (string.IsNullOrEmpty(AccountManager.CurrentAccount.SiteId))
-		{
-			Account currentAccount = AccountManager.CurrentAccount;
-			currentAccount.SiteId = await AccountManager.GetSiteId();
-			flag = true;
-		}
-		if (!flag)
-		{
-			return;
-		}
-		await using AppDbContext db = new AppDbContext();
-		db.Update(AccountManager.CurrentAccount);
+		IsNoAccountOverlayVisible = false;
 		try
 		{
-			await db.SaveChangesAsync();
+			if (!await Browser.WaitForElementExistsAsync(".auth_h > h2 > a > strong", 1500))
+			{
+				return;
+			}
+			string siteId = await AccountManager.GetSiteId();
+			string image = await Browser.ExecuteScriptAsync("document.querySelector('div.user_photo > span > a > img')?.src");
+			if (!ReferenceEquals(sender, Wv) || !ReferenceEquals(account, AccountManager.CurrentAccount)
+				|| string.IsNullOrWhiteSpace(siteId)
+				|| (!string.IsNullOrWhiteSpace(account.SiteId) && account.SiteId != siteId))
+			{
+				return;
+			}
+			bool changed = string.IsNullOrWhiteSpace(account.SiteId);
+			account.SiteId = siteId;
+			if (!string.IsNullOrWhiteSpace(image) && image != "null" && image != account.ImageSource)
+			{
+				account.ImageSource = image;
+				changed = true;
+			}
+			if (changed)
+			{
+				await using AppDbContext db = new AppDbContext();
+				Account stored = await db.Accounts.FindAsync(account.Id);
+				if (stored == null || (!string.IsNullOrWhiteSpace(stored.SiteId) && stored.SiteId != siteId))
+				{
+					return;
+				}
+				stored.SiteId = siteId;
+				stored.ImageSource = account.ImageSource;
+				await db.SaveChangesAsync();
+			}
+			// A manual sign-in may be followed by closing Windows without a tray exit.
+			if (!AccountManager.IsChanging && ReferenceEquals(account, AccountManager.CurrentAccount))
+			{
+				await AccountManager.SaveCurrentSessionAsync();
+			}
 		}
-		catch
+		catch (Exception ex)
 		{
+			Pw.Hub.Infrastructure.Logging.Log.For<AccountPage>().Warn(
+				"Не удалось сохранить данные авторизации после перехода: " + ex.GetType().Name);
 		}
 	}
 

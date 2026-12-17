@@ -214,31 +214,23 @@ public class AccountManager(IBrowser browser) : IAccountManager
 		{
 			await SaveCookies();
 			await using AppDbContext db = new AppDbContext();
-			Account account = await db.Accounts.FindAsync(accountId);
-			INotifyPropertyChanged currentAccount = CurrentAccount;
-			if (currentAccount != null && _accountPropertyChangedHandler != null)
+			Account account = await db.Accounts.FindAsync(accountId)
+				?? throw new InvalidOperationException("Аккаунт не найден");
+			string previousUri = browser.Source?.ToString();
+			if (!PwNavigationPolicy.IsAllowedUrl(previousUri))
 			{
-				try
-				{
-					currentAccount.PropertyChanged -= _accountPropertyChangedHandler;
-				}
-				catch
-				{
-				}
+				previousUri = "https://pwonline.ru/";
 			}
-			CurrentAccount = account ?? throw new InvalidOperationException("Аккаунт не найден");
+			await browser.CreateNewSessionAsync(BrowserSessionIsolationMode.SeparateProfile, account.Id);
+			if (CurrentAccount != null && _accountPropertyChangedHandler != null)
+			{
+				CurrentAccount.PropertyChanged -= _accountPropertyChangedHandler;
+			}
+			CurrentAccount = account;
 			AttachToCurrentAccountPropertyChanged();
-			string previousUri = browser.Source?.ToString() ?? "https://pwonline.ru";
-			await browser.CreateNewSessionAsync(BrowserSessionIsolationMode.SeparateProfile, CurrentAccount.Id);
-			FingerprintProfile profile = await LoadOrCreateFingerprintAsync(CurrentAccount.Id);
+			FingerprintProfile profile = await LoadOrCreateFingerprintAsync(account.Id);
 			await browser.ApplyAntiDetectAsync(profile);
-			await EnsureBrowserReadyAsync();
-			Cookie[] cookieAsync = (File.Exists(GetCookieFilePath()) ? (JsonSerializer.Deserialize<Cookie[]>(await File.ReadAllTextAsync(GetCookieFilePath()), JsonSerializerOptions.Web) ?? Array.Empty<Cookie>()) : Array.Empty<Cookie>());
-			Cookie[] profileCookies = await browser.GetCookiesAsync();
-			if ((browser.CurrentProfileWasCreated || profileCookies.Length == 0) && cookieAsync.Length > 0)
-			{
-				await browser.ImportCookiesAsync(cookieAsync);
-			}
+			await RestoreSessionAsync();
 			await browser.NavigateAsync(previousUri);
 			if (!(await browser.WaitForElementExistsAsync(".main_menu", 30000)))
 			{
@@ -295,7 +287,7 @@ public class AccountManager(IBrowser browser) : IAccountManager
 
 	public async Task<bool> IsAuthorizedAsync()
 	{
-		if (!(await browser.WaitForElementExistsAsync(".auth_h > h2 > a > strong", 500)))
+		if (!(await browser.WaitForElementExistsAsync(".auth_h > h2 > a > strong", 1500)))
 		{
 			return false;
 		}
@@ -305,11 +297,7 @@ public class AccountManager(IBrowser browser) : IAccountManager
 			await Task.Delay(200);
 			text = await GetSiteId();
 		}
-		if (text != CurrentAccount.SiteId)
-		{
-			return false;
-		}
-		return true;
+		return !string.IsNullOrWhiteSpace(text) && text == CurrentAccount?.SiteId;
 	}
 
 	public async Task ImportBrowserSessionAsync(Cookie[] cookies)
@@ -434,7 +422,7 @@ public class AccountManager(IBrowser browser) : IAccountManager
 
 	public async Task<string> GetSiteId()
 	{
-		return (await browser.ExecuteScriptAsync("$('.auth_h > h2 > a > strong')[0].innerText")).Trim('"').Replace("null", "");
+		return await browser.ExecuteScriptAsync("document.querySelector('.auth_h > h2 > a > strong')?.innerText.trim() ?? ''");
 	}
 
 	private void AttachToCurrentAccountPropertyChanged()
@@ -468,12 +456,7 @@ public class AccountManager(IBrowser browser) : IAccountManager
 
 	private string GetCookieFilePath()
 	{
-		string result = Path.Combine("Cookies", $"{CurrentAccount.Id:N}{".json"}");
-		if (!Directory.Exists("Cookies"))
-		{
-			Directory.CreateDirectory("Cookies");
-		}
-		return result;
+		return Path.Combine(AppContext.BaseDirectory, CookieFolder, CurrentAccount.Id + CookieFileExtension);
 	}
 
 	private string GetFingerprintFilePath(string accountId)
@@ -524,12 +507,81 @@ public class AccountManager(IBrowser browser) : IAccountManager
 		}
 	}
 
+	private async Task RestoreSessionAsync()
+	{
+		string path = GetCookieFilePath();
+		if (!File.Exists(path))
+		{
+			return;
+		}
+		Cookie[] saved;
+		try
+		{
+			saved = JsonSerializer.Deserialize<Cookie[]>(await File.ReadAllTextAsync(path), JsonSerializerOptions.Web)
+				?? Array.Empty<Cookie>();
+		}
+		catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+		{
+			_log.Warn("Резервная копия сессии недоступна. Используется профиль WebView2.");
+			return;
+		}
+
+		Cookie[] existing = (await browser.GetCookiesAsync())
+			.Where(c => IsAllowedCookieDomain(c.Domain)).ToArray();
+		// WebView2 can retain preferences while dropping session-only cookies on exit.
+		// Never replace live cookies with an older snapshot.
+		bool restoreSession = !existing.Any(c => c.IsSession)
+			&& !string.IsNullOrWhiteSpace(CurrentAccount.SiteId);
+		Cookie[] missing = saved.Where(c => c != null && IsAllowedCookieDomain(c.Domain)
+			&& !string.IsNullOrWhiteSpace(c.Name)
+			&& (c.IsSession || c.Expires.ToUniversalTime() > DateTime.UtcNow)
+			&& (existing.Length == 0 || (restoreSession && c.IsSession))
+			&& !existing.Any(live => live.Name == c.Name && live.Path == c.Path
+				&& string.Equals(live.Domain, c.Domain, StringComparison.OrdinalIgnoreCase)))
+			.ToArray();
+		if (missing.Length > 0)
+		{
+			try
+			{
+				await browser.ImportCookiesAsync(missing);
+			}
+			catch (ArgumentException)
+			{
+				_log.Warn("В резервной копии есть некорректные cookies. Продолжаем загрузку профиля.");
+			}
+		}
+	}
+
 	private async Task SaveCookies()
 	{
-		if (CurrentAccount != null && !(await GetSiteId() != CurrentAccount.SiteId))
+		if (string.IsNullOrWhiteSpace(CurrentAccount?.SiteId) || await GetSiteId() != CurrentAccount.SiteId)
 		{
-			string contents = JsonSerializer.Serialize(await browser.GetCookiesAsync(), JsonSerializerOptions.Web);
-			await File.WriteAllTextAsync(GetCookieFilePath(), contents);
+			return;
+		}
+		Cookie[] cookies = (await browser.GetCookiesAsync())
+			.Where(c => IsAllowedCookieDomain(c.Domain)).ToArray();
+		if (cookies.Length == 0)
+		{
+			return;
+		}
+		string path = GetCookieFilePath();
+		string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+		try
+		{
+			Directory.CreateDirectory(Path.GetDirectoryName(path));
+			await File.WriteAllTextAsync(temporary, JsonSerializer.Serialize(cookies, JsonSerializerOptions.Web));
+			File.Move(temporary, path, overwrite: true);
+		}
+		catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+		{
+			_log.Warn("Не удалось обновить резервную копию сессии PW Online.");
+		}
+		finally
+		{
+			if (File.Exists(temporary))
+			{
+				File.Delete(temporary);
+			}
 		}
 	}
 
