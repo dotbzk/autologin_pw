@@ -11,35 +11,25 @@ public class ModulesSyncService : IModulesSyncService
 {
 	private readonly ModuleService _moduleService;
 
-	private readonly ModulesApiClient _modulesApi;
-
 	public ModulesSyncService()
 	{
 		_moduleService = new ModuleService();
-		_modulesApi = new ModulesApiClient();
 	}
 
 	public async Task<bool> SyncInstalledAsync()
 	{
-		_ = 1;
+		if (!AuthState.IsSignedIn)
+		{
+			return false;
+		}
 		try
 		{
-			if (_modulesApi.CurrentUser == null)
-			{
-				try
-				{
-					await _modulesApi.MeAsync();
-				}
-				catch
-				{
-				}
-			}
-			string text = _modulesApi.CurrentUser?.UserId;
-			if (string.IsNullOrWhiteSpace(text))
+			var api = new ModulesApiClient();
+			List<ModuleDto> source = await api.GetInstalledAsync(api.CurrentUser.UserId);
+			if (api.Token != AuthState.Token || !AuthState.IsSignedIn)
 			{
 				return false;
 			}
-			List<ModuleDto> source = await _modulesApi.GetInstalledAsync(text);
 			HashSet<Guid> hashSet = new HashSet<Guid>(source.Select((ModuleDto m) => m.Id));
 			Guid result2;
 			HashSet<Guid> hashSet2 = new HashSet<Guid>(from m in _moduleService.LoadModules()

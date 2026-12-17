@@ -28,6 +28,10 @@ public class MainViewModel : BaseViewModel
 
 	private readonly ModuleService _moduleService = new ModuleService();
 
+	private bool _openingLibrary;
+
+	private ModulesLibraryWindow? _libraryWindow;
+
 	private DateTime _lastUpdateCheck = DateTime.MinValue;
 
 	private List<string> _lastUpdates = new List<string>();
@@ -110,10 +114,10 @@ public class MainViewModel : BaseViewModel
 		_runCoordinator = runCoordinator;
 		_dialogs = dialogs ?? new UiDialogService();
 		_accounts = accounts ?? new AccountsService();
-		OpenModulesLibraryCommand = new RelayCommand(delegate
+		OpenModulesLibraryCommand = new RelayCommand(async delegate
 		{
-			OpenModulesLibrary();
-		});
+			await OpenModulesLibraryAsync();
+		}, _ => !_openingLibrary);
 		OpenProfileCommand = new RelayCommand(delegate
 		{
 			OpenProfile();
@@ -328,25 +332,60 @@ public class MainViewModel : BaseViewModel
 		}
 	}
 
-	private void OpenModulesLibrary()
+	private async Task OpenModulesLibraryAsync()
 	{
+		if (_openingLibrary)
+		{
+			return;
+		}
+		if (_libraryWindow?.IsVisible == true)
+		{
+			_libraryWindow.Activate();
+			return;
+		}
+		_openingLibrary = true;
 		try
 		{
-			ModulesLibraryWindow window = new ModulesLibraryWindow();
-			_windowService.ShowWindow(window);
+			bool signedIn = await AuthState.VerifyModuleSessionAsync();
+			if (System.Windows.Application.Current?.MainWindow?.IsVisible != true)
+			{
+				return;
+			}
+			if (!signedIn && _windowService.ShowDialog(new LoginRegisterWindow()) != true)
+			{
+				return;
+			}
+			_libraryWindow = new ModulesLibraryWindow();
+			_libraryWindow.Closed += (_, _) => _libraryWindow = null;
+			_windowService.ShowWindow(_libraryWindow);
 			IsUpdatesPopupOpen = false;
 		}
 		catch
 		{
+			_dialogs.Alert("Не удалось открыть библиотеку модулей. Проверьте подключение и повторите попытку.");
+		}
+		finally
+		{
+			_openingLibrary = false;
+			CommandManager.InvalidateRequerySuggested();
 		}
 	}
 
 	private void OpenProfile()
 	{
+		if (!AuthState.IsSignedIn)
+		{
+			_dialogs.Alert("Чтобы открыть профиль, сначала войдите в библиотеку модулей.");
+			return;
+		}
 		try
 		{
-			ProfileEditWindow window = new ProfileEditWindow();
-			_windowService.ShowDialog(window);
+			string previousToken = AuthState.Token;
+			_windowService.ShowDialog(new ProfileEditWindow());
+			if (previousToken != AuthState.Token)
+			{
+				_libraryWindow?.Close();
+			}
 		}
 		catch
 		{
@@ -395,6 +434,10 @@ public class MainViewModel : BaseViewModel
 
 	public async Task CheckUpdatesDebouncedAsync(bool force = false)
 	{
+		if (!AuthState.IsSignedIn)
+		{
+			return;
+		}
 		try
 		{
 			if (!force && DateTime.UtcNow - _lastUpdateCheck < TimeSpan.FromSeconds(60.0))

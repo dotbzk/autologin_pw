@@ -160,11 +160,6 @@ public class App : System.Windows.Application
 		});
 		NotifyIcon.MouseDoubleClick += NotifyIconOnMouseDoubleClick;
 		System.Windows.Application.Current.ShutdownMode = ShutdownMode.OnExplicitShutdown;
-		if (new LoginRegisterWindow().ShowDialog() != true)
-		{
-			System.Windows.Application.Current.Shutdown();
-			return;
-		}
 		MainWindow mainWindow = new MainWindow();
 		System.Windows.Application.Current.MainWindow = mainWindow;
 		mainWindow.Show();

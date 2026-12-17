@@ -42,18 +42,9 @@ public class ModulesApiClient
 		BaseUrl = baseUrl?.TrimEnd('/') ?? Environment.GetEnvironmentVariable("PW_MODULES_API")?.TrimEnd('/') ?? "https://api.pw-hub.ru";
 		_http = ((handler == null) ? new HttpClient() : new HttpClient(handler));
 		_http.Timeout = TimeSpan.FromSeconds(15.0);
-		try
-		{
-			AuthState.Load();
-			if (!string.IsNullOrWhiteSpace(AuthState.Token))
-			{
-				Token = AuthState.Token;
-				ApplyAuthHeader();
-			}
-		}
-		catch
-		{
-		}
+		Token = AuthState.Token;
+		CurrentUser = AuthState.CurrentUser;
+		ApplyAuthHeader();
 	}
 
 	private void ApplyAuthHeader()
@@ -67,6 +58,7 @@ public class ModulesApiClient
 
 	public async Task<AuthResponse> RegisterAsync(string username, string password)
 	{
+		_http.DefaultRequestHeaders.Remove("X-Auth-Token");
 		string requestUri = BaseUrl + "/api/auth/register";
 		HttpResponseMessage httpResponseMessage = await _http.PostAsync(requestUri, new StringContent(JsonSerializer.Serialize(new { username, password }, JsonOptions), Encoding.UTF8, "application/json"));
 		if (!httpResponseMessage.IsSuccessStatusCode)
@@ -90,6 +82,7 @@ public class ModulesApiClient
 
 	public async Task<AuthResponse> LoginAsync(string username, string password)
 	{
+		_http.DefaultRequestHeaders.Remove("X-Auth-Token");
 		string requestUri = BaseUrl + "/api/auth/login";
 		HttpResponseMessage httpResponseMessage = await _http.PostAsync(requestUri, new StringContent(JsonSerializer.Serialize(new { username, password }, JsonOptions), Encoding.UTF8, "application/json"));
 		if (!httpResponseMessage.IsSuccessStatusCode)
@@ -114,11 +107,13 @@ public class ModulesApiClient
 	public async Task<UserDto> MeAsync()
 	{
 		ApplyAuthHeader();
-		HttpResponseMessage httpResponseMessage = await _http.GetAsync(BaseUrl + "/api/auth/me");
-		if (!httpResponseMessage.IsSuccessStatusCode)
+		using HttpResponseMessage httpResponseMessage = await _http.GetAsync(BaseUrl + "/api/auth/me");
+		if (httpResponseMessage.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
 		{
+			CurrentUser = null;
 			return null;
 		}
+		httpResponseMessage.EnsureSuccessStatusCode();
 		UserDto userDto = JsonSerializer.Deserialize<UserDto>(await httpResponseMessage.Content.ReadAsStringAsync(), JsonOptions);
 		if (userDto != null)
 		{
@@ -298,11 +293,9 @@ public class ModulesApiClient
 		string requestUri = BaseUrl + "/api/modules/installed?userId=" + Uri.EscapeDataString(userId ?? string.Empty);
 		ApplyAuthHeader();
 		using HttpResponseMessage resp = await _http.GetAsync(requestUri);
-		if (!resp.IsSuccessStatusCode)
-		{
-			return new List<ModuleDto>();
-		}
-		return JsonSerializer.Deserialize<List<ModuleDto>>(await resp.Content.ReadAsStringAsync(), JsonOptions) ?? new List<ModuleDto>();
+		resp.EnsureSuccessStatusCode();
+		return JsonSerializer.Deserialize<List<ModuleDto>>(await resp.Content.ReadAsStringAsync(), JsonOptions)
+			?? throw new JsonException("Сервис не вернул список установленных модулей.");
 	}
 
 	public async Task<ModuleDto> GetModuleAsync(Guid id)

@@ -61,7 +61,7 @@ public sealed class RunModuleCoordinator : IRunModuleCoordinator
 	{
 		try
 		{
-			if (Guid.TryParse(module.Id, out var result))
+			if (AuthState.IsSignedIn && Guid.TryParse(module.Id, out var result))
 			{
 				await new ModulesApiClient().IncrementRunAsync(result);
 			}

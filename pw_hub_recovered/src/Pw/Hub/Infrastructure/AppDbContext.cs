@@ -12,7 +12,11 @@ public class AppDbContext : DbContext
 
 	protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
 	{
-		optionsBuilder.UseSqlite("Data Source=pwhub.db");
+		var connection = new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+		{
+			DataSource = System.IO.Path.Combine(System.AppContext.BaseDirectory, "pwhub.db")
+		};
+		optionsBuilder.UseSqlite(connection.ToString());
 	}
 
 	protected override void OnModelCreating(ModelBuilder modelBuilder)
