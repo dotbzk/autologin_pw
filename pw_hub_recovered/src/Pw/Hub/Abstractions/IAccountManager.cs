@@ -26,6 +26,10 @@ public interface IAccountManager
 
 	Task SaveCurrentSessionAsync();
 
+	Task CheckPageSessionAsync(Account account);
+
+	void MarkSignedOut();
+
 	Task<bool> IsAuthorizedAsync();
 
 	Task<Account> GetAccountAsync();

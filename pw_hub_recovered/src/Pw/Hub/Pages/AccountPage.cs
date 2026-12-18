@@ -513,6 +513,8 @@ public class AccountPage : UserControl, IWebViewHost, INotifyPropertyChanged, IC
 		}
 	}
 
+	private ulong _latestNavigationId;
+
 	private void WvOnNavigationStarting(object sender, CoreWebView2NavigationStartingEventArgs e)
 	{
 		bool flag = false;
@@ -534,6 +536,12 @@ public class AccountPage : UserControl, IWebViewHost, INotifyPropertyChanged, IC
 			}
 			e.Cancel = true;
 			return;
+		}
+		if (ReferenceEquals(sender, Wv))
+		{
+			_latestNavigationId = e.NavigationId;
+			if (e.IsUserInitiated && PwNavigationPolicy.IsLogoutUrl(e.Uri))
+				AccountManager?.MarkSignedOut();
 		}
 		try
 		{
@@ -663,23 +671,55 @@ public class AccountPage : UserControl, IWebViewHost, INotifyPropertyChanged, IC
 		{
 		}
 		Account account = AccountManager.CurrentAccount;
-		if (account == null || !e.IsSuccess || !ReferenceEquals(sender, Wv))
+		if (account == null || !ReferenceEquals(sender, Wv) || _latestNavigationId != e.NavigationId)
 		{
 			return;
 		}
 		IsNoAccountOverlayVisible = false;
+		if (!e.IsSuccess || e.HttpStatusCode is < 200 or >= 400)
+		{
+			Pw.Hub.Infrastructure.Logging.Log.For<AccountPage>().Warn(
+				$"Проверка сессии пропущена. Ошибка загрузки: {e.WebErrorStatus}, HTTP {e.HttpStatusCode}.");
+			return;
+		}
+		bool switching = AccountManager.IsChanging;
+		ulong navigationId = e.NavigationId;
+		bool IsCurrentPage() => ReferenceEquals(sender, Wv) && _latestNavigationId == navigationId
+			&& ReferenceEquals(account, AccountManager.CurrentAccount) && !AccountManager.IsChanging;
 		try
 		{
+			// Some logout buttons submit a form or run JavaScript without a logout URL.
+			await Browser.ExecuteScriptAsync("""
+				(() => {
+				  if (window.__pwLogoutListener) return;
+				  window.__pwLogoutListener = true;
+				  document.addEventListener('click', event => {
+				    if (!event.isTrusted) return;
+				    const el = event.target.closest('a,button,input[type=submit],[role=button]');
+				    if (el && [el.innerText, el.title, el.value, el.getAttribute('aria-label')]
+				      .some(s => /^(выйти|выход|выйти из аккаунта|log out|sign out)$/i.test((s || '').trim())))
+				      window.chrome.webview.postMessage('pw-hub:sign-out');
+				  }, true);
+				})()
+				""");
+			if (switching || !IsCurrentPage())
+				return;
 			if (!await Browser.WaitForElementExistsAsync(".auth_h > h2 > a > strong", 1500))
 			{
+				if (IsCurrentPage())
+					await AccountManager.CheckPageSessionAsync(account);
 				return;
 			}
 			string siteId = await AccountManager.GetSiteId();
 			string image = await Browser.ExecuteScriptAsync("document.querySelector('div.user_photo > span > a > img')?.src");
-			if (!ReferenceEquals(sender, Wv) || !ReferenceEquals(account, AccountManager.CurrentAccount)
-				|| string.IsNullOrWhiteSpace(siteId)
-				|| (!string.IsNullOrWhiteSpace(account.SiteId) && account.SiteId != siteId))
+			if (!IsCurrentPage() || string.IsNullOrWhiteSpace(siteId))
 			{
+				return;
+			}
+			if (!string.IsNullOrWhiteSpace(account.SiteId) && account.SiteId != siteId)
+			{
+				Pw.Hub.Infrastructure.Logging.Log.For<AccountPage>().Warn(
+					"На сайте открыт другой аккаунт. Копии сессии оставлены без изменений.");
 				return;
 			}
 			bool changed = string.IsNullOrWhiteSpace(account.SiteId);
@@ -702,15 +742,15 @@ public class AccountPage : UserControl, IWebViewHost, INotifyPropertyChanged, IC
 				await db.SaveChangesAsync();
 			}
 			// A manual sign-in may be followed by closing Windows without a tray exit.
-			if (!AccountManager.IsChanging && ReferenceEquals(account, AccountManager.CurrentAccount))
+			if (IsCurrentPage())
 			{
-				await AccountManager.SaveCurrentSessionAsync();
+				await AccountManager.CheckPageSessionAsync(account);
 			}
 		}
 		catch (Exception ex)
 		{
 			Pw.Hub.Infrastructure.Logging.Log.For<AccountPage>().Warn(
-				"Не удалось сохранить данные авторизации после перехода: " + ex.GetType().Name);
+				"Не удалось проверить сессию после перехода: " + ex.GetType().Name);
 		}
 	}
 
@@ -722,6 +762,12 @@ public class AccountPage : UserControl, IWebViewHost, INotifyPropertyChanged, IC
 			try
 			{
 				text = e.TryGetWebMessageAsString();
+				if (text == "pw-hub:sign-out" && ReferenceEquals(sender, Wv?.CoreWebView2)
+					&& PwNavigationPolicy.IsAllowedUrl(e.Source))
+				{
+					AccountManager?.MarkSignedOut();
+					return;
+				}
 			}
 			catch
 			{

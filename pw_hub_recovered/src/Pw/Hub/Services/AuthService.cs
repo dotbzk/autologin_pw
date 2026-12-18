@@ -56,20 +56,30 @@ public class AuthService
 			}
 			List<Account> notAuthorized = new List<Account>();
 			List<Account> reAuthorized = new List<Account>();
+			int uncheckedCount = 0;
 			IAccountManager manager = mainWindow2.AccountPage.AccountManager;
 			foreach (Account account in list)
 			{
-				await manager.ChangeAccountAsync(account.Id);
-				if (await manager.IsAuthorizedAsync())
+				try
 				{
-					reAuthorized.Add(account);
+					await manager.ChangeAccountAsync(account.Id);
+					if (await manager.IsAuthorizedAsync())
+					{
+						reAuthorized.Add(account);
+						continue;
+					}
 				}
-				else
+				catch (Exception ex)
 				{
-					notAuthorized.Add(account);
+					Infrastructure.Logging.Log.For<AuthService>().Warn("Не удалось проверить авторизацию: " + ex.GetType().Name);
+					uncheckedCount++;
+					continue;
 				}
+				notAuthorized.Add(account);
 			}
-			app.NotifyIcon.ShowBalloonTip(5, "Проверка авторизации", $"Не авторизованы: {notAuthorized.Count}, Авторизовались: {reAuthorized.Count}", (notAuthorized.Count <= 0) ? ToolTipIcon.Info : ToolTipIcon.Warning);
+			app.NotifyIcon.ShowBalloonTip(5, "Проверка авторизации",
+				$"Вход подтверждён: {reAuthorized.Count}. Без авторизации: {notAuthorized.Count}. Не удалось проверить: {uncheckedCount}.",
+				notAuthorized.Count + uncheckedCount == 0 ? ToolTipIcon.Info : ToolTipIcon.Warning);
 		}
 		finally
 		{

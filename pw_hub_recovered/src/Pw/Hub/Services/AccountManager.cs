@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
-using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
@@ -19,9 +18,10 @@ public class AccountManager(IBrowser browser) : IAccountManager
 {
 	private static readonly ILogger _log = Log.For<AccountManager>();
 
-	private const string CookieFileExtension = ".json";
-
-	private const string CookieFolder = "Cookies";
+	private const string Home = "https://pwonline.ru/";
+	private static readonly string CookieFolder = Path.Combine(AppContext.BaseDirectory, "Cookies");
+	private readonly Dictionary<string, DateTime> _retryAfter = new();
+	private bool _observedLogout;
 
 	private volatile bool _isChanging;
 
@@ -45,132 +45,8 @@ public class AccountManager(IBrowser browser) : IAccountManager
 
 	public event Action<bool> CurrentAccountChanging;
 
-	public async Task ChangeAccountAsync(string accountId, AccountSwitchOptions opts)
-	{
-		await _semaphoreSlim.WaitAsync();
-		SetChanging(value: true);
-		try
-		{
-			Stopwatch.StartNew();
-			_log.Info("ChangeAccount(v1): start", new Dictionary<string, object>
-			{
-				{ "accountId", accountId },
-				{ "createFreshSession", opts.CreateFreshSession },
-				{
-					"sessionMode",
-					opts.SessionMode.ToString()
-				}
-			});
-			await SaveCookies();
-			await using AppDbContext db = new AppDbContext();
-			Account account = await db.Accounts.FindAsync(accountId);
-			INotifyPropertyChanged currentAccount = CurrentAccount;
-			if (currentAccount != null && _accountPropertyChangedHandler != null)
-			{
-				try
-				{
-					currentAccount.PropertyChanged -= _accountPropertyChangedHandler;
-				}
-				catch
-				{
-				}
-			}
-			CurrentAccount = account ?? throw new InvalidOperationException("Аккаунт не найден");
-			AttachToCurrentAccountPropertyChanged();
-			string previousUri = browser.Source?.ToString() ?? "https://pwonline.ru";
-			if (opts.CreateFreshSession)
-			{
-				try
-				{
-					await browser.CreateNewSessionAsync(opts.SessionMode);
-				}
-				catch
-				{
-				}
-				try
-				{
-					FingerprintProfile profile = await LoadOrCreateFingerprintAsync(CurrentAccount.Id);
-					await browser.ApplyAntiDetectAsync(profile);
-				}
-				catch
-				{
-				}
-			}
-			else if (EnsureNewSessionBeforeSwitchAsync != null)
-			{
-				try
-				{
-					await EnsureNewSessionBeforeSwitchAsync();
-				}
-				catch
-				{
-				}
-			}
-			await EnsureBrowserReadyAsync();
-			try
-			{
-				_log.Debug("ChangeAccount(v1): browser ready");
-			}
-			catch
-			{
-			}
-			Cookie[] cookies = (File.Exists(GetCookieFilePath()) ? (JsonSerializer.Deserialize<Cookie[]>(await File.ReadAllTextAsync(GetCookieFilePath()), JsonSerializerOptions.Web) ?? Array.Empty<Cookie>()) : Array.Empty<Cookie>());
-			await Task.Delay(3000);
-			await browser.SetCookieAsync(cookies);
-			await browser.NavigateAsync(previousUri);
-			await browser.ReloadAsync();
-			if (!(await browser.WaitForElementExistsAsync(".main_menu", 30000)))
-			{
-				try
-				{
-					await browser.NavigateAsync("https://pwonline.ru/");
-				}
-				catch
-				{
-				}
-				if (!(await browser.WaitForElementExistsAsync(".main_menu", 15000)))
-				{
-					throw new InvalidOperationException("Страница не загрузилась вовремя после повторной попытки");
-				}
-			}
-			bool isAuthorized = await IsAuthorizedAsync();
-			if (!isAuthorized)
-			{
-				try
-				{
-					await browser.NavigateAsync("https://pwonline.ru/");
-				}
-				catch
-				{
-				}
-				await Task.Delay(300);
-				if (await browser.WaitForElementExistsAsync(".main_menu", 10000))
-				{
-					isAuthorized = await IsAuthorizedAsync();
-				}
-				if (!isAuthorized)
-				{
-					return;
-				}
-			}
-			await SaveCookies();
-			account.LastVisit = DateTime.UtcNow;
-			db.Update(account);
-			await db.SaveChangesAsync();
-			try
-			{
-				this.CurrentAccountChanged?.Invoke(account);
-			}
-			catch
-			{
-			}
-		}
-		finally
-		{
-			SetChanging(value: false);
-			_semaphoreSlim.Release();
-		}
-	}
+	public Task ChangeAccountAsync(string accountId, AccountSwitchOptions opts) =>
+		SwitchAsync(accountId, opts);
 
 	private void SetChanging(bool value)
 	{
@@ -178,17 +54,6 @@ public class AccountManager(IBrowser browser) : IAccountManager
 		try
 		{
 			this.CurrentAccountChanging?.Invoke(value);
-		}
-		catch
-		{
-		}
-	}
-
-	private async Task EnsureBrowserReadyAsync()
-	{
-		try
-		{
-			await browser.ExecuteScriptAsync("(function(){return 'ok';})()");
 		}
 		catch
 		{
@@ -206,86 +71,81 @@ public class AccountManager(IBrowser browser) : IAccountManager
 		return result;
 	}
 
-	public async Task ChangeAccountAsync(string accountId)
+	public Task ChangeAccountAsync(string accountId) => SwitchAsync(accountId, null);
+
+	private async Task SwitchAsync(string accountId, AccountSwitchOptions? options)
 	{
 		await _semaphoreSlim.WaitAsync();
-		SetChanging(value: true);
+		SetChanging(true);
 		try
 		{
-			await SaveCookies();
+			try
+			{
+				await SaveCookies();
+			}
+			catch (Exception ex)
+			{
+				_log.Warn("Не удалось проверить предыдущую сессию перед переключением: " + ex.GetType().Name);
+			}
 			await using AppDbContext db = new AppDbContext();
 			Account account = await db.Accounts.FindAsync(accountId)
 				?? throw new InvalidOperationException("Аккаунт не найден");
 			string previousUri = browser.Source?.ToString();
-			if (!PwNavigationPolicy.IsAllowedUrl(previousUri))
-			{
-				previousUri = "https://pwonline.ru/";
-			}
-			await browser.CreateNewSessionAsync(BrowserSessionIsolationMode.SeparateProfile, account.Id);
+			if (!PwNavigationPolicy.IsAllowedUrl(previousUri) || PwNavigationPolicy.IsLogoutUrl(previousUri))
+				previousUri = Home;
+
+			if (options is { CreateFreshSession: true } fresh)
+				await browser.CreateNewSessionAsync(fresh.SessionMode);
+			else if (options.HasValue && EnsureNewSessionBeforeSwitchAsync != null)
+				await EnsureNewSessionBeforeSwitchAsync();
+			else
+				await browser.CreateNewSessionAsync(BrowserSessionIsolationMode.SeparateProfile, account.Id);
+
 			if (CurrentAccount != null && _accountPropertyChangedHandler != null)
-			{
 				CurrentAccount.PropertyChanged -= _accountPropertyChangedHandler;
-			}
 			CurrentAccount = account;
+			_observedLogout = false;
 			AttachToCurrentAccountPropertyChanged();
 			FingerprintProfile profile = await LoadOrCreateFingerprintAsync(account.Id);
 			await browser.ApplyAntiDetectAsync(profile);
-			await RestoreSessionAsync();
-			await browser.NavigateAsync(previousUri);
-			if (!(await browser.WaitForElementExistsAsync(".main_menu", 30000)))
-			{
-				try
-				{
-					await browser.NavigateAsync("https://pwonline.ru/");
-				}
-				catch
-				{
-				}
-				if (!(await browser.WaitForElementExistsAsync(".main_menu", 15000)))
-				{
-					throw new InvalidOperationException("Страница не загрузилась вовремя после повторной попытки");
-				}
-			}
-			bool isAuthorized = await IsAuthorizedAsync();
-			if (!isAuthorized)
-			{
-				try
-				{
-					await browser.NavigateAsync("https://pwonline.ru/");
-				}
-				catch
-				{
-				}
-				await Task.Delay(300);
-				if (await browser.WaitForElementExistsAsync(".main_menu", 10000))
-				{
-					isAuthorized = await IsAuthorizedAsync();
-				}
-				if (!isAuthorized)
-				{
-					return;
-				}
-			}
+			if (options is not { CreateFreshSession: true } && browser.CurrentProfileWasCreated && !string.IsNullOrEmpty(account.SiteId))
+				_log.Info("Профиль ранее привязанного аккаунта создан заново.");
+
+			await LoadPageAsync(Home);
+			if (!await VerifyOrRestoreAsync(account, new SessionBackups(account, CookieFolder)))
+				return;
 			await SaveCookies();
 			account.LastVisit = DateTime.UtcNow;
-			db.Update(account);
 			await db.SaveChangesAsync();
-			try
-			{
-				this.CurrentAccountChanged?.Invoke(account);
-			}
-			catch
-			{
-			}
+			if (previousUri != Home)
+				await browser.NavigateAndWaitAsync(previousUri);
+			CurrentAccountChanged?.Invoke(account);
+		}
+		catch (Exception ex)
+		{
+			_log.Warn("Переключение аккаунта прервано: " + ex.GetType().Name);
+			throw;
 		}
 		finally
 		{
-			SetChanging(value: false);
+			SetChanging(false);
 			_semaphoreSlim.Release();
 		}
 	}
 
-	public async Task<bool> IsAuthorizedAsync()
+	private async Task LoadPageAsync(string url)
+	{
+		await browser.NavigateAndWaitAsync(url);
+		if (!await browser.WaitForElementExistsAsync(".main_menu", 10000))
+		{
+			_log.Warn("На странице PW Online не появилось меню. Проверка авторизации прервана.");
+			throw new TimeoutException("PW Online не загрузил меню. Авторизация не проверена.");
+		}
+	}
+
+	public Task<bool> IsAuthorizedAsync() => IsAuthorizedAsync(CurrentAccount);
+
+	private async Task<bool> IsAuthorizedAsync(Account account)
 	{
 		if (!(await browser.WaitForElementExistsAsync(".auth_h > h2 > a > strong", 1500)))
 		{
@@ -297,7 +157,7 @@ public class AccountManager(IBrowser browser) : IAccountManager
 			await Task.Delay(200);
 			text = await GetSiteId();
 		}
-		return !string.IsNullOrWhiteSpace(text) && text == CurrentAccount?.SiteId;
+		return !string.IsNullOrWhiteSpace(text) && text == account?.SiteId;
 	}
 
 	public async Task ImportBrowserSessionAsync(Cookie[] cookies)
@@ -311,21 +171,17 @@ public class AccountManager(IBrowser browser) : IAccountManager
 				throw new InvalidOperationException("Перед импортом браузерной сессии выберите аккаунт в PW Hub.");
 			}
 			Cookie[] allowedCookies = (cookies ?? Array.Empty<Cookie>())
-				.Where((Cookie cookie) => IsAllowedCookieDomain(cookie.Domain))
+				.Where((Cookie cookie) => PwNavigationPolicy.IsCookieDomain(cookie.Domain))
 				.ToArray();
 			if (allowedCookies.Length == 0)
 			{
 				throw new InvalidOperationException("Браузер не передал cookies авторизации PW.");
 			}
-			Cookie[] previousCookies = await browser.GetCookiesAsync();
+			Cookie[] previousCookies = await GetPwCookiesAsync();
 			try
 			{
 				await browser.ImportCookiesAsync(allowedCookies);
-				await browser.NavigateAsync("https://pwonline.ru/");
-				if (!(await browser.WaitForElementExistsAsync(".main_menu", 30000)))
-				{
-					throw new InvalidOperationException("PW Online не завершил загрузку после импорта сессии.");
-				}
+				await LoadPageAsync(Home);
 				if (!(await browser.WaitForElementExistsAsync(".auth_h > h2 > a > strong", 10000)))
 				{
 					throw new InvalidOperationException("Импортированная браузерная сессия не авторизована на PW Online.");
@@ -351,14 +207,14 @@ public class AccountManager(IBrowser browser) : IAccountManager
 				account.LastVisit = DateTime.UtcNow;
 				CurrentAccount.LastVisit = account.LastVisit;
 				await db.SaveChangesAsync();
-				await SaveCookies();
+				await SaveCookies(newLogin: true);
 				CurrentAccountChanged?.Invoke(CurrentAccount);
 			}
 			catch
 			{
 				try
 				{
-					await browser.SetCookieAsync(previousCookies);
+					await browser.ReplacePwCookiesAsync(previousCookies);
 					await browser.ReloadAsync();
 				}
 				catch
@@ -387,9 +243,9 @@ public class AccountManager(IBrowser browser) : IAccountManager
 			{
 				throw new InvalidOperationException("Выбранный аккаунт PW Hub изменился. Обновите расширение и повторите попытку.");
 			}
-			Cookie[] cookies = (await browser.GetCookiesAsync())
-				.Where((Cookie cookie) => IsAllowedCookieDomain(cookie.Domain))
-				.ToArray();
+			if (!await IsAuthorizedAsync())
+				throw new InvalidOperationException("Аккаунт PW Online не подтверждён.");
+			Cookie[] cookies = await GetPwCookiesAsync();
 			if (cookies.Length == 0)
 			{
 				throw new InvalidOperationException("В выбранном аккаунте PW Hub не найдены cookies авторизации PW.");
@@ -415,14 +271,14 @@ public class AccountManager(IBrowser browser) : IAccountManager
 		}
 	}
 
-	public async Task<Account> GetAccountAsync()
-	{
-		return CurrentAccount;
-	}
+	public Task<Account> GetAccountAsync() => Task.FromResult(CurrentAccount);
 
 	public async Task<string> GetSiteId()
 	{
-		return await browser.ExecuteScriptAsync("document.querySelector('.auth_h > h2 > a > strong')?.innerText.trim() ?? ''");
+		string value = await browser.ExecuteScriptAsync("document.querySelector('.auth_h > h2 > a > strong')?.innerText.trim() ?? ''");
+		if (value == null || value == "null")
+			throw new InvalidOperationException("Не удалось прочитать данные аккаунта на странице PW Online.");
+		return value;
 	}
 
 	private void AttachToCurrentAccountPropertyChanged()
@@ -452,11 +308,6 @@ public class AccountManager(IBrowser browser) : IAccountManager
 		catch
 		{
 		}
-	}
-
-	private string GetCookieFilePath()
-	{
-		return Path.Combine(AppContext.BaseDirectory, CookieFolder, CurrentAccount.Id + CookieFileExtension);
 	}
 
 	private string GetFingerprintFilePath(string accountId)
@@ -507,88 +358,159 @@ public class AccountManager(IBrowser browser) : IAccountManager
 		}
 	}
 
-	private async Task RestoreSessionAsync()
+	public void MarkSignedOut()
 	{
-		string path = GetCookieFilePath();
-		if (!File.Exists(path))
-		{
+		if (CurrentAccount == null)
 			return;
-		}
-		Cookie[] saved;
-		try
-		{
-			saved = JsonSerializer.Deserialize<Cookie[]>(await File.ReadAllTextAsync(path), JsonSerializerOptions.Web)
-				?? Array.Empty<Cookie>();
-		}
-		catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
-		{
-			_log.Warn("Резервная копия сессии недоступна. Используется профиль WebView2.");
-			return;
-		}
-
-		Cookie[] existing = (await browser.GetCookiesAsync())
-			.Where(c => IsAllowedCookieDomain(c.Domain)).ToArray();
-		// WebView2 can retain preferences while dropping session-only cookies on exit.
-		// Never replace live cookies with an older snapshot.
-		bool restoreSession = !existing.Any(c => c.IsSession)
-			&& !string.IsNullOrWhiteSpace(CurrentAccount.SiteId);
-		Cookie[] missing = saved.Where(c => c != null && IsAllowedCookieDomain(c.Domain)
-			&& !string.IsNullOrWhiteSpace(c.Name)
-			&& (c.IsSession || c.Expires.ToUniversalTime() > DateTime.UtcNow)
-			&& (existing.Length == 0 || (restoreSession && c.IsSession))
-			&& !existing.Any(live => live.Name == c.Name && live.Path == c.Path
-				&& string.Equals(live.Domain, c.Domain, StringComparison.OrdinalIgnoreCase)))
-			.ToArray();
-		if (missing.Length > 0)
-		{
-			try
-			{
-				await browser.ImportCookiesAsync(missing);
-			}
-			catch (ArgumentException)
-			{
-				_log.Warn("В резервной копии есть некорректные cookies. Продолжаем загрузку профиля.");
-			}
-		}
+		_observedLogout = false;
+		new SessionBackups(CurrentAccount, CookieFolder).MarkSignedOut();
 	}
 
-	private async Task SaveCookies()
+	public async Task CheckPageSessionAsync(Account account)
 	{
-		if (string.IsNullOrWhiteSpace(CurrentAccount?.SiteId) || await GetSiteId() != CurrentAccount.SiteId)
-		{
+		if (IsChanging || !ReferenceEquals(CurrentAccount, account))
 			return;
-		}
-		Cookie[] cookies = (await browser.GetCookiesAsync())
-			.Where(c => IsAllowedCookieDomain(c.Domain)).ToArray();
-		if (cookies.Length == 0)
-		{
-			return;
-		}
-		string path = GetCookieFilePath();
-		string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+		await _semaphoreSlim.WaitAsync();
 		try
 		{
-			Directory.CreateDirectory(Path.GetDirectoryName(path));
-			await File.WriteAllTextAsync(temporary, JsonSerializer.Serialize(cookies, JsonSerializerOptions.Web));
-			File.Move(temporary, path, overwrite: true);
-		}
-		catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-		{
-			_log.Warn("Не удалось обновить резервную копию сессии PW Online.");
+			if (!ReferenceEquals(CurrentAccount, account) || !PwNavigationPolicy.IsAllowedUrl(browser.Source?.AbsoluteUri))
+				return;
+			string siteId = await GetSiteId();
+			if (!string.IsNullOrWhiteSpace(siteId) && siteId == account.SiteId)
+			{
+				await SaveCookies(newLogin: _observedLogout);
+				return;
+			}
+			var backups = new SessionBackups(account, CookieFolder);
+			if (backups.IsSignedOut && string.IsNullOrWhiteSpace(siteId))
+			{
+				_observedLogout = true;
+				return;
+			}
+			if (PwNavigationPolicy.IsLogoutUrl(browser.Source?.AbsoluteUri)
+				|| !await browser.ElementExistsAsync(".main_menu")
+				|| await browser.ExecuteScriptAsync("Array.from(document.querySelectorAll('input[type=password],iframe[src*=captcha]')).some(e => e.getClientRects().length > 0)") == "true")
+				return;
+			SetChanging(true);
+			if (await VerifyOrRestoreAsync(account, backups))
+				await SaveCookies(newLogin: _observedLogout);
 		}
 		finally
 		{
-			if (File.Exists(temporary))
+			if (IsChanging)
+				SetChanging(false);
+			_semaphoreSlim.Release();
+		}
+	}
+
+	internal async Task<bool> VerifyOrRestoreAsync(Account account, SessionBackups backups)
+	{
+		Uri initialPage = browser.Source;
+		if (await IsAuthorizedAsync(account))
+			return true;
+		if (!string.IsNullOrWhiteSpace(await GetSiteId()))
+		{
+			_log.Warn("На странице обнаружен другой аккаунт. Восстановление пропущено.");
+			return false;
+		}
+		if (backups.IsSignedOut)
+		{
+			_observedLogout = true;
+			_log.Info("Восстановление пропущено после ручного выхода.");
+			return false;
+		}
+		if (string.IsNullOrWhiteSpace(account.SiteId))
+		{
+			_log.Info("Аккаунт ещё не привязан к PW Online. Требуется вход на сайте.");
+			return false;
+		}
+		if (_retryAfter.TryGetValue(account.Id, out DateTime retry) && retry > DateTime.UtcNow)
+			return false;
+
+		Cookie[] original = await GetPwCookiesAsync();
+		_log.Warn(original.Length == 0
+			? "Авторизация отсутствует. В профиле нет cookies PW Online."
+			: "Cookies присутствуют, но сайт не подтвердил авторизацию.");
+		var candidates = await Task.Run(backups.Candidates);
+		if (candidates.Count == 0)
+		{
+			_log.Warn("Сайт загрузился без авторизации. Доступных копий сессии нет.");
+			return false;
+		}
+		if (initialPage != browser.Source || !await browser.ElementExistsAsync(".main_menu"))
+			return false;
+		_retryAfter[account.Id] = DateTime.UtcNow.AddMinutes(2);
+		bool accepted = false;
+		bool changed = false;
+		try
+		{
+			for (int index = 0; index < candidates.Count; index++)
 			{
-				File.Delete(temporary);
+				if (backups.IsSignedOut || !string.IsNullOrWhiteSpace(await GetSiteId()))
+					break;
+				_log.Info($"Проверка копии сессии {index + 1} из {candidates.Count}.");
+				changed = true;
+				try
+				{
+					await browser.ReplacePwCookiesAsync(candidates[index]);
+				}
+				catch (ArgumentException)
+				{
+					_log.Warn("Некорректный формат cookies. Копия пропущена.");
+					continue;
+				}
+				await LoadPageAsync(Home);
+				if (backups.IsSignedOut)
+					break;
+				if (await IsAuthorizedAsync(account))
+				{
+					accepted = true;
+					_log.Info("Сессия восстановлена. Аккаунт подтверждён.");
+					return true;
+				}
+				if (!string.IsNullOrWhiteSpace(await GetSiteId()))
+				{
+					_log.Warn("Копия принадлежит другому аккаунту. Восстановление отменено.");
+					break;
+				}
+				_log.Warn("Сайт не подтвердил вход по этой копии.");
+			}
+			return false;
+		}
+		finally
+		{
+			if (changed && !accepted && !backups.IsSignedOut)
+			{
+				try
+				{
+					await browser.ReplacePwCookiesAsync(original);
+					_log.Info("Возвращены исходные cookies профиля. История сохранена.");
+				}
+				catch (Exception ex)
+				{
+					_log.Warn("Не удалось вернуть исходные cookies профиля: " + ex.GetType().Name);
+					throw;
+				}
+				await browser.NavigateAndWaitAsync(Home);
 			}
 		}
 	}
 
-	private static bool IsAllowedCookieDomain(string? domain)
+	private async Task<Cookie[]> GetPwCookiesAsync() =>
+		(await browser.GetCookiesAsync()).Where(c => PwNavigationPolicy.IsCookieDomain(c.Domain)).ToArray();
+
+	private async Task SaveCookies(bool newLogin = false)
 	{
-		string value = (domain ?? string.Empty).Trim().TrimStart('.').ToLowerInvariant();
-		return value == "pwonline.ru" || value.EndsWith(".pwonline.ru", StringComparison.Ordinal)
-			|| value == "pw.mail.ru" || value.EndsWith(".pw.mail.ru", StringComparison.Ordinal);
+		Account account = CurrentAccount;
+		if (string.IsNullOrWhiteSpace(account?.SiteId) || await GetSiteId() != account.SiteId)
+			return;
+		Cookie[] cookies = await GetPwCookiesAsync();
+		if (cookies.Length == 0 || await GetSiteId() != account.SiteId)
+			return;
+		var backups = new SessionBackups(account, CookieFolder);
+		await Task.Run(() => backups.Save(cookies, newLogin));
+		_retryAfter.Remove(account.Id);
+		if (!backups.IsSignedOut)
+			_observedLogout = false;
 	}
 }

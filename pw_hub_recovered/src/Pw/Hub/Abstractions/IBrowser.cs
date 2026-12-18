@@ -14,6 +14,8 @@ public interface IBrowser
 
 	Task NavigateAsync(string url);
 
+	Task NavigateAndWaitAsync(string url);
+
 	Task ReloadAsync();
 
 	Task<bool> ElementExistsAsync(string selector);
@@ -22,7 +24,7 @@ public interface IBrowser
 
 	Task<Cookie[]> GetCookiesAsync();
 
-	Task SetCookieAsync(Cookie[] cookie);
+	Task ReplacePwCookiesAsync(Cookie[] cookies);
 
 	Task ImportCookiesAsync(Cookie[] cookies);
 
