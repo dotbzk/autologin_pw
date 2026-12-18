@@ -1,6 +1,7 @@
 {
-  "version": "1.0.14",
+  "version": "1.0.15",
   "changes": [
+    "PW Account Hub now checks the account when recovering encrypted session backups, respects sign-out and reports profile damage.",
     "PW Account Hub now opens without a module library login and restores the last selected PW account.",
     "Improved PW Online session recovery and protected local modules when library synchronization fails.",
     "Fixed Game Launcher Bot Settings saving, coordinate tests, and pre-launch memory cleanup feedback.",

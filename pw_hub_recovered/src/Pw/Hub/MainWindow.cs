@@ -585,11 +585,12 @@ public class MainWindow : Window, IComponentConnector
 				CollapseSiblings(treeViewItem);
 			}
 		}
-		catch (Exception)
+		catch (Exception ex)
 		{
 			try
 			{
-				StatusBarText.Text = "Не удалось переключить аккаунт. Перезапустите PW Account Hub.";
+				await Dispatcher.InvokeAsync(() => StatusBarText.Text = ex is System.IO.InvalidDataException
+					? ex.Message : "Не удалось открыть аккаунт. Подробности в журнале PW Account Hub.");
 			}
 			catch
 			{

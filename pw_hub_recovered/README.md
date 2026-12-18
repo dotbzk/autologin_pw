@@ -88,11 +88,23 @@ Opening the module library checks the saved module token and prompts for login
 only when needed. Canceling leaves the local workspace open. Module sync, update
 checks and module profile features become available after library sign-in.
 
-The Hub reads the account's cookie backup before the first website request.
-It seeds empty profiles and can restore missing session cookies for a known
-account when WebView2 has retained only persistent cookies. Existing cookies
-take precedence. After a verified website login, the Hub saves the PW cookie
-snapshot using an atomic file replacement.
+The Hub first loads PW Online with the selected WebView2 profile. After a
+verified login it keeps up to three recent PW cookie snapshots per account in
+`Cookies/History`. Windows DPAPI protects new snapshots for the current Windows
+user. Earlier `Cookies/<id>.json` files remain unchanged and can serve as a
+fallback while the new history fills up.
+
+If a loaded PW page shows a guest, the Hub tries snapshots newest first and
+checks the displayed PW account against the saved SiteId. It stops on an account
+mismatch or a navigation failure and attempts to restore the previous cookies.
+A recognized manual sign-out disables recovery until the next verified sign-in
+or import. Expired or revoked sessions can require signing in again.
+
+The daily `logs/YYYY-MM-DD.jsonl` file records recovery results and profile
+checks. If that directory is unwritable, logs go to
+`%LOCALAPPDATA%\GameToolsHub\PwHub\logs`. The Hub checks Chromium settings JSON
+and the SQLite cookies file header before opening an existing profile. On signs
+of damage it stops opening the affected profile and leaves its files in place.
 
 The browser extension in `../pw_hub_browser_extension` can transfer an authorized
 PW Online session between Chrome or Edge and the selected PW Hub account.

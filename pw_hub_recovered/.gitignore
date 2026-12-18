@@ -1,5 +1,7 @@
 src/bin/
 src/obj/
+tests/bin/
+tests/obj/
 src/logs/
 src/Cookies/
 src/Fingerprints/

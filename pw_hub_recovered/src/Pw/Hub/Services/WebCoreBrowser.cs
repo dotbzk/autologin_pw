@@ -47,6 +47,8 @@ public class WebCoreBrowser : IBrowser
 
 	public string UserDataFolder => _userDataDir;
 
+	public bool IsPersistentProfile => _profileIsPersistent;
+
 	public Uri Source
 	{
 		get
@@ -317,7 +319,8 @@ public class WebCoreBrowser : IBrowser
 					catch
 					{
 					}
-					if (previousUri != null && PwNavigationPolicy.IsAllowedUrl(previousUri.ToString()))
+					if (previousUri != null && PwNavigationPolicy.IsAllowedUrl(previousUri.ToString())
+						&& !PwNavigationPolicy.IsLogoutUrl(previousUri.ToString()))
 					{
 						replacement.CoreWebView2.Navigate(previousUri.ToString());
 					}
@@ -406,6 +409,49 @@ public class WebCoreBrowser : IBrowser
 		});
 	}
 
+	public Task NavigateAndWaitAsync(string url)
+	{
+		if (!PwNavigationPolicy.IsAllowedUrl(url))
+			throw new ArgumentException("Недопустимый адрес PW Online.");
+		return OnUiAsync(async delegate
+		{
+			await EnsureCoreAndSetBackgroundAsync();
+			var core = _webView.CoreWebView2;
+			var completed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+			ulong? navigationId = null;
+			void Started(object sender, CoreWebView2NavigationStartingEventArgs e)
+			{
+				navigationId ??= e.NavigationId;
+				if (navigationId != e.NavigationId)
+					completed.TrySetException(new OperationCanceledException("Страница сменилась во время проверки."));
+			}
+			void Finished(object sender, CoreWebView2NavigationCompletedEventArgs e)
+			{
+				if (e.NavigationId == navigationId)
+				{
+					bool success = e.IsSuccess && e.HttpStatusCode is >= 200 and < 400
+						&& PwNavigationPolicy.IsAllowedUrl(core.Source);
+					if (!success)
+						_log.Warn($"Ошибка загрузки при проверке сессии: {e.WebErrorStatus}, HTTP {e.HttpStatusCode}.");
+					completed.TrySetResult(success);
+				}
+			}
+			core.NavigationStarting += Started;
+			core.NavigationCompleted += Finished;
+			try
+			{
+				core.Navigate(url);
+				if (!await completed.Task.WaitAsync(TimeSpan.FromSeconds(30)))
+					throw new IOException("Страница PW Online не загрузилась.");
+			}
+			finally
+			{
+				core.NavigationStarting -= Started;
+				core.NavigationCompleted -= Finished;
+			}
+		});
+	}
+
 	public Task ReloadAsync()
 	{
 		return OnUiAsync(async delegate
@@ -444,14 +490,18 @@ public class WebCoreBrowser : IBrowser
 		});
 	}
 
-	public Task SetCookieAsync(Cookie[] cookie)
+	public Task ReplacePwCookiesAsync(Cookie[] cookies)
 	{
 		return OnUiAsync(async delegate
 		{
 			await EnsureCoreAndSetBackgroundAsync();
 			CoreWebView2CookieManager cookieManager = _webView.CoreWebView2.CookieManager;
-			cookieManager.DeleteAllCookies();
-			AddOrUpdateCookies(cookieManager, cookie);
+			foreach (var cookie in await cookieManager.GetCookiesAsync(null))
+			{
+				if (PwNavigationPolicy.IsCookieDomain(cookie.Domain))
+					cookieManager.DeleteCookie(cookie);
+			}
+			AddOrUpdateCookies(cookieManager, cookies.Where(c => PwNavigationPolicy.IsCookieDomain(c.Domain)).ToArray());
 		});
 	}
 
@@ -484,7 +534,6 @@ public class WebCoreBrowser : IBrowser
 	{
 		return OnUiAsync(async delegate
 		{
-			Uri previousUri = _webView?.Source ?? new Uri("https://pwonline.ru");
 			string oldDir = _userDataDir;
 			bool oldProfileIsPersistent = _profileIsPersistent;
 			string newDir = null;
@@ -499,8 +548,20 @@ public class WebCoreBrowser : IBrowser
 				}
 				else
 				{
-					newDir = GetPersistentProfileDir(persistentProfileId, out bool created);
-					CurrentProfileWasCreated = created;
+					try
+					{
+						newDir = GetPersistentProfileDir(persistentProfileId, out bool created);
+						CurrentProfileWasCreated = created;
+						if (!created)
+							await Task.Run(() => ProfileHealth.Check(newDir));
+						else
+							_log.Info("Создан новый профиль WebView2 для аккаунта.");
+					}
+					catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+					{
+						_log.Warn("Папка постоянного профиля WebView2 недоступна: " + ex.GetType().Name);
+						throw;
+					}
 				}
 				coreWebView2CreationProperties.UserDataFolder = newDir;
 			}
@@ -527,8 +588,18 @@ public class WebCoreBrowser : IBrowser
 			catch
 			{
 			}
-			await _host.PreloadAsync(newWv);
-			await newWv.EnsureCoreWebView2Async();
+			try
+			{
+				await _host.PreloadAsync(newWv);
+				await newWv.EnsureCoreWebView2Async();
+			}
+			catch (Exception ex)
+			{
+				_log.Warn("Ошибка открытия профиля WebView2: " + ex.GetType().Name + $" (0x{ex.HResult:X8})");
+				(newWv.Parent as System.Windows.Controls.Panel)?.Children.Remove(newWv);
+				newWv.Dispose();
+				throw;
+			}
 			_webView = newWv;
 			_activeMode = effMode;
 			_userDataDir = ((effMode == BrowserSessionIsolationMode.SeparateProfile) ? newDir : null);
@@ -542,11 +613,7 @@ public class WebCoreBrowser : IBrowser
 			{
 			}
 			await _host.FinalizeSwapAsync(newWv);
-			// AccountManager restores the selected profile before its first request.
-			if (!_profileIsPersistent)
-			{
-				newWv.Source = previousUri;
-			}
+			// The caller starts navigation after the new profile is ready.
 			if (!oldProfileIsPersistent && !string.IsNullOrWhiteSpace(oldDir))
 			{
 				_ = TryDeleteDirWithRetries(oldDir);
@@ -663,7 +730,8 @@ public class WebCoreBrowser : IBrowser
 	{
 		byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(accountId));
 		string profileName = Convert.ToHexString(hash).ToLowerInvariant()[..32];
-		string path = Path.Combine(ProfilesRoot(), profileName);
+		string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+			"GameToolsHub", "PwHub", "Profiles", profileName);
 		created = !Directory.Exists(path);
 		Directory.CreateDirectory(path);
 		return path;

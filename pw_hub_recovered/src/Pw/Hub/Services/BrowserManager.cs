@@ -78,22 +78,13 @@ public class BrowserManager
 			Browser = browser,
 			AccountManager = am
 		};
-		if (!string.IsNullOrWhiteSpace(options?.StartUrl))
+		try
 		{
-			try
-			{
-				await browser.NavigateAsync(options.StartUrl);
-			}
-			catch (Exception ex2)
-			{
-				try
-				{
-					_log.Warn("CreateAsync: start navigation failed", new Dictionary<string, object> { { "ex", ex2.Message } });
-				}
-				catch
-				{
-				}
-			}
+			await browser.NavigateAsync(string.IsNullOrWhiteSpace(options?.StartUrl) ? "https://pwonline.ru/" : options.StartUrl);
+		}
+		catch (Exception ex)
+		{
+			_log.Warn("Не удалось открыть начальную страницу: " + ex.GetType().Name);
 		}
 		sw.Stop();
 		_log.Info("CreateAsync: created", new Dictionary<string, object>
@@ -115,7 +106,7 @@ public class BrowserManager
 		string profileDir = null;
 		try
 		{
-			if (value.Browser is WebCoreBrowser webCoreBrowser)
+			if (value.Browser is WebCoreBrowser webCoreBrowser && !webCoreBrowser.IsPersistentProfile)
 			{
 				profileDir = webCoreBrowser.UserDataFolder;
 			}
