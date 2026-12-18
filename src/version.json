@@ -1,6 +1,8 @@
 {
-  "version": "1.0.13",
+  "version": "1.0.14",
   "changes": [
+    "PW Account Hub now opens without a module library login and restores the last selected PW account.",
+    "Improved PW Online session recovery and protected local modules when library synchronization fails.",
     "Fixed Game Launcher Bot Settings saving, coordinate tests, and pre-launch memory cleanup feedback.",
     "Recovered PW Account Hub automatically after an embedded WebView2 browser process crash and added detailed diagnostics.",
     "Added secure two-way PW Online session transfer between PW Account Hub and Chrome or Edge.",
