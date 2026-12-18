@@ -1,6 +1,9 @@
 {
-  "version": "1.0.10",
+  "version": "1.0.11",
   "changes": [
+    "Open the local workspace without signing in. The module library prompts for credentials only when needed.",
+    "Reopen the last selected PW account and restore missing session cookies before loading PW Online.",
+    "Keep installed modules when the library service fails to return the installation list.",
     "Recovered the embedded browser automatically after a WebView2 process crash and added detailed failure diagnostics.",
     "Added secure two-way PW Online session transfer between PW Account Hub and Chrome or Edge.",
     "Restored the Russian interface, dialogs, messages, logs, editor descriptions, bundled script panels, and browser-session connection flow.",
