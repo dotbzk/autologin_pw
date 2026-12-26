@@ -30,6 +30,7 @@ internal static class SessionRecoveryChecks
 			CheckBackups(root);
 			await CheckRecovery(root);
 			await CheckScriptProfile(root);
+			await CheckDelayedSignIn(root);
 			await CheckSessionDiagnostics(root);
 			CheckPromoScripts();
 			Assert(PwNavigationPolicy.IsLogoutUrl("https://pwonline.ru/?do=logout"), "logout query");
@@ -58,7 +59,8 @@ internal static class SessionRecoveryChecks
 			await Task.Run(() => backups.Save([cookie], false));
 			try
 			{
-				await new AccountManager(new FakeBrowser { Refusal = status }).OpenProfileAsync(account, backups);
+				var browser = new FakeBrowser { Refusal = status, ProfileSiteId = "private-wrong" };
+				await new AccountManager(browser).OpenProfileAsync(account, backups);
 				throw new Exception("Expected site refusal");
 			}
 			catch (SiteRefusalException) { }
@@ -209,6 +211,40 @@ internal static class SessionRecoveryChecks
 		}
 	}
 
+	private static async Task CheckDelayedSignIn(string root)
+	{
+		var account = new Account { SiteId = "expected" };
+		var backups = new SessionBackups(account, root);
+		backups.Save(Snapshot("expected"), false);
+		var delayed = new FakeBrowser { Refusal = 403, ProfileSiteId = "expected", PendingReads = 2 };
+		Assert(await new AccountManager(delayed).OpenProfileAsync(account, backups), "late sign-in accepted");
+		Assert(delayed.Reads == 3 && delayed.Requests == 1 && delayed.Writes.Count == 0,
+			"observe the current document without retry or backup replacement");
+
+		async Task ExpectRefusal(FakeBrowser browser, int expectedMinReads)
+		{
+			try
+			{
+				await new AccountManager(browser).OpenProfileAsync(account, backups);
+				throw new Exception("Unverified profile accepted");
+			}
+			catch (SiteRefusalException ex)
+			{
+				Assert(ex.Status == browser.Refusal && browser.Requests == 1 && browser.Writes.Count == 0,
+					"preserve HTTP refusal and original cookies");
+				Assert(expectedMinReads == 0 ? browser.Reads == 0 : browser.Reads >= expectedMinReads,
+					"only poll eligible profiles");
+			}
+		}
+
+		await ExpectRefusal(new FakeBrowser { Refusal = 403, ProfileSiteId = "other" }, 1);
+		await ExpectRefusal(new FakeBrowser { Refusal = 429, ProfileSiteId = "expected" }, 0);
+		await ExpectRefusal(new FakeBrowser { Refusal = 403, Source = new("https://example.org/") }, 0);
+		await ExpectRefusal(new FakeBrowser { Refusal = 403, ProfileSiteId = "" }, 2);
+		backups.MarkSignedOut();
+		await ExpectRefusal(new FakeBrowser { Refusal = 403, ProfileSiteId = "expected" }, 0);
+	}
+
 	private static void CheckPromoScripts()
 	{
 		foreach (string script in new[] { "apply_promo_code.lua", "apply_promo_code_parallel.lua" })
@@ -270,9 +306,17 @@ internal static class SessionRecoveryChecks
 		public int Refusal;
 		public int Requests;
 		public readonly List<string> Writes = new();
-		public Uri Source => new("https://pwonline.ru/");
+		public Uri Source { get; init; } = new("https://pwonline.ru/");
 		public bool CurrentProfileWasCreated => false;
-		public Task<string> ExecuteScriptAsync(string script) => Task.FromResult(_siteId);
+		public int PendingReads;
+		public int Reads;
+		public Task<string> ExecuteScriptAsync(string script)
+		{
+			if (!script.Contains("document.readyState"))
+				return Task.FromResult(_siteId);
+			Reads++;
+			return Task.FromResult(Reads <= PendingReads ? "null" : ProfileSiteId);
+		}
 		public Task<bool> ElementExistsAsync(string selector) => Task.FromResult(selector == ".main_menu" || _siteId != "");
 		public Task<bool> WaitForElementExistsAsync(string selector, int timeoutMs = 5000) => ElementExistsAsync(selector);
 		public Task<Cookie[]> GetCookiesAsync() => Task.FromResult(Snapshot(Writes.LastOrDefault() ?? "original"));

@@ -144,8 +144,70 @@ public class AccountManager(IBrowser browser) : IAccountManager
 				["lastVisit"] = account.LastVisit == DateTime.MinValue ? null : account.LastVisit
 			});
 
-		await LoadPageAsync(Home);
+		try
+		{
+			await LoadPageAsync(Home);
+		}
+		catch (SiteRefusalException ex) when (ex.Status == 403 && !string.IsNullOrWhiteSpace(account.SiteId))
+		{
+			// Only the freshly opened profile can finish signing in here. Never retry
+			// the request or replace its cookies on an HTTP error.
+			if (await WaitForProfileSignInAsync(account, backups))
+				return true;
+			throw;
+		}
 		return await VerifyOrRestoreAsync(account, backups);
+	}
+
+	private async Task<bool> WaitForProfileSignInAsync(Account account, SessionBackups backups)
+	{
+		const int timeoutMs = 8000;
+		const int intervalMs = 250;
+		const string readAccount = """
+			document.readyState === 'complete' && document.querySelector('.main_menu')
+				? (document.querySelector('.auth_h > h2 > a > strong')?.innerText.trim() ?? '')
+				: ''
+			""";
+		var timer = Stopwatch.StartNew();
+		_log.Info("Получен HTTP 403. Ожидаю завершения загрузки профиля до 8 секунд без повторного запроса.");
+		while (timer.ElapsedMilliseconds < timeoutMs)
+		{
+			Uri page = browser.Source;
+			if (!ReferenceEquals(account, CurrentAccount) || backups.IsSignedOut
+				|| !PwNavigationPolicy.IsAllowedUrl(page?.AbsoluteUri) || PwNavigationPolicy.IsLogoutUrl(page.AbsoluteUri))
+			{
+				_log.Info("Ожидание остановлено из-за выхода, смены аккаунта или перехода за пределы PW Online.");
+				return false;
+			}
+			string siteId;
+			try
+			{
+				siteId = await browser.ExecuteScriptAsync(readAccount)
+					.WaitAsync(TimeSpan.FromMilliseconds(Math.Max(1, timeoutMs - timer.ElapsedMilliseconds)));
+			}
+			catch (TimeoutException)
+			{
+				break;
+			}
+			catch (Exception error)
+			{
+				_log.Warn("Не удалось проверить страницу после HTTP 403.", SessionDiagnostics.Failure(error));
+				return false;
+			}
+			if (page == browser.Source && !string.IsNullOrWhiteSpace(siteId) && siteId != "null")
+			{
+				if (siteId != account.SiteId || !ReferenceEquals(account, CurrentAccount) || backups.IsSignedOut)
+				{
+					_log.Warn("После HTTP 403 аккаунт не совпал с выбранным профилем или выполнен выход.");
+					return false;
+				}
+				_log.Info($"После HTTP 403 вход в выбранный аккаунт подтверждён через {timer.ElapsedMilliseconds} мс.");
+				return true;
+			}
+			await Task.Delay((int)Math.Clamp(timeoutMs - timer.ElapsedMilliseconds, 0, intervalMs));
+		}
+		_log.Warn("За 8 секунд после HTTP 403 вход не подтверждён. Переключение прервано.");
+		return false;
 	}
 
 	private async Task LoadPageAsync(string url)
@@ -156,7 +218,7 @@ public class AccountManager(IBrowser browser) : IAccountManager
 		}
 		catch (Exception ex)
 		{
-			_log.Warn("Главная страница PW Online не загрузилась. Состояние входа неизвестно.", SessionDiagnostics.Failure(ex));
+			_log.Warn("Ошибка загрузки главной страницы PW Online. Вход пока не подтверждён.", SessionDiagnostics.Failure(ex));
 			throw;
 		}
 		if (!await browser.WaitForElementExistsAsync(".main_menu", 10000))

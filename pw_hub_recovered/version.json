@@ -1,6 +1,7 @@
 {
-  "version": "1.0.14",
+  "version": "1.0.15",
   "changes": [
+    "Wait up to eight seconds for the selected account to appear after an initial HTTP 403 without reloading the page.",
     "Trace session checks, browser errors and backup recovery by profile without logging account names or cookie values.",
     "Use persistent account profiles for Lua scripts and wait for verified sign-in and page loading in both promo scripts.",
     "Use native WebView2 browser settings and pause background account checks for 30 minutes after HTTP 403 or 429.",
