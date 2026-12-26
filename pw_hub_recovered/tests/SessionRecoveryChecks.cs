@@ -5,6 +5,7 @@ using System.Linq;
 using System.Text.Json;
 using System.Threading.Tasks;
 using Pw.Hub.Abstractions;
+using Pw.Hub.Infrastructure.Logging;
 using Pw.Hub.Models;
 using Pw.Hub.Services;
 
@@ -22,12 +23,14 @@ internal static class SessionRecoveryChecks
 	public static async Task Main()
 	{
 		string root = Directory.CreateTempSubdirectory("pw-session-checks-").FullName;
+		Log.Initialize(new LoggerConfig { LogsDirectory = root });
 		try
 		{
 			CheckProfile(root);
 			CheckBackups(root);
 			await CheckRecovery(root);
 			await CheckScriptProfile(root);
+			await CheckSessionDiagnostics(root);
 			CheckPromoScripts();
 			Assert(PwNavigationPolicy.IsLogoutUrl("https://pwonline.ru/?do=logout"), "logout query");
 			Assert(PwNavigationPolicy.IsLogoutUrl("https://pwonline.ru/logout.php"), "logout path");
@@ -36,7 +39,50 @@ internal static class SessionRecoveryChecks
 		}
 		finally
 		{
+			Log.Shutdown();
 			Directory.Delete(root, true);
+		}
+	}
+
+	private static async Task CheckSessionDiagnostics(string root)
+	{
+		async Task Simulate(string id, int status)
+		{
+			var account = new Account { Id = id, Name = "private-name", SiteId = "private-login" };
+			using var scope = SessionDiagnostics.Begin(id, "скрипт");
+			var backups = new SessionBackups(account, root);
+			// A repeated identical snapshot is intentionally skipped by SessionBackups.
+			Cookie cookie = Snapshot("private-value-" + Guid.NewGuid())[0];
+			cookie.Name = "private-cookie";
+			cookie.Path = "/pin/private-code";
+			await Task.Run(() => backups.Save([cookie], false));
+			try
+			{
+				await new AccountManager(new FakeBrowser { Refusal = status }).OpenProfileAsync(account, backups);
+				throw new Exception("Expected site refusal");
+			}
+			catch (SiteRefusalException) { }
+		}
+
+		await Task.WhenAll(Simulate("private-id-a", 403), Simulate("private-id-b", 429));
+		await Simulate("private-id-a", 403);
+		Assert(!Log.CaptureContext().ContainsKey("profile"), "session context leaked");
+		Log.Shutdown();
+		string[] lines = Directory.GetFiles(root, "*.jsonl").SelectMany(File.ReadLines).ToArray();
+		Assert(!lines.Any(line => line.Contains("private-")), "sensitive session data logged");
+		var contexts = lines.Select(line => JsonSerializer.Deserialize<LogEntry>(line, JsonSerializerOptions.Web).Context)
+			.Where(ctx => ctx.ContainsKey("checkId")).ToArray();
+		var checks = contexts.GroupBy(ctx => ctx["checkId"].ToString()).ToArray();
+		Assert(checks.Length == 3, "unique check per operation");
+		Assert(contexts.Select(ctx => ctx["profile"].ToString()).Distinct().Count() == 2, "stable profile keys");
+		foreach (var check in checks)
+		{
+			Assert(check.Select(ctx => ctx["profile"].ToString()).Distinct().Count() == 1, "parallel profile isolation");
+			Assert(check.Any(ctx => ctx.ContainsKey("profileCreated")), "profile state logged");
+			Assert(check.Any(ctx => ctx.TryGetValue("sessionCookies", out var count) && count.ToString() == "1"),
+				"cookie counts logged without values");
+			Assert(check.Any(ctx => ctx.TryGetValue("httpStatus", out var code) && code.ToString() is "403" or "429"),
+				"refusal logged");
 		}
 	}
 

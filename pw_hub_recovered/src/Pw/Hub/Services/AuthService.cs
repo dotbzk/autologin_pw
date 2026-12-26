@@ -63,6 +63,9 @@ public class AuthService
 			{
 				if (!ignoreVisibility && mainWindow2.IsVisible)
 					return;
+				using var trace = SessionDiagnostics.Begin(account.Id, ignoreVisibility ? "проверка из трея" : "фоновая проверка");
+				using var trigger = Infrastructure.Logging.Log.BeginScope(new Dictionary<string, object?>
+					{ ["trigger"] = ignoreVisibility ? "трей" : "таймер" });
 				try
 				{
 					await manager.ChangeAccountAsync(account.Id);

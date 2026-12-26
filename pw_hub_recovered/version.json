@@ -1,6 +1,7 @@
 {
-  "version": "1.0.13",
+  "version": "1.0.14",
   "changes": [
+    "Trace session checks, browser errors and backup recovery by profile without logging account names or cookie values.",
     "Use persistent account profiles for Lua scripts and wait for verified sign-in and page loading in both promo scripts.",
     "Use native WebView2 browser settings and pause background account checks for 30 minutes after HTTP 403 or 429.",
     "Keep three encrypted PW session backups per account and verify the account before accepting a restored session.",

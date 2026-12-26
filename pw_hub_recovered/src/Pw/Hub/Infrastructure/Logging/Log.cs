@@ -11,6 +11,29 @@ namespace Pw.Hub.Infrastructure.Logging;
 
 public static class Log
 {
+	private static readonly AsyncLocal<Dictionary<string, object?>?> Scope = new();
+
+	private sealed class RestoreScope(Dictionary<string, object?>? previous) : IDisposable
+	{
+		public void Dispose() => Scope.Value = previous;
+	}
+
+	internal static Dictionary<string, object?> CaptureContext(IDictionary<string, object?>? fields = null)
+	{
+		var result = Scope.Value is { } scope ? new Dictionary<string, object?>(scope) : new();
+		if (fields != null)
+			foreach (var pair in fields)
+				result[pair.Key] = pair.Value;
+		return result;
+	}
+
+	internal static IDisposable BeginScope(IDictionary<string, object?> fields)
+	{
+		var restore = new RestoreScope(Scope.Value);
+		Scope.Value = CaptureContext(fields);
+		return restore;
+	}
+
 	private sealed class CategoryLogger(string category) : ILogger
 	{
 		private readonly string _category = category;
@@ -28,7 +51,7 @@ public static class Log
 					EventId = eventId,
 					Exception = ex?.ToString(),
 					ThreadId = Environment.CurrentManagedThreadId,
-					Context = ((ctx != null) ? new Dictionary<string, object>(ctx) : new Dictionary<string, object>())
+					Context = CaptureContext(ctx)
 				});
 			}
 		}

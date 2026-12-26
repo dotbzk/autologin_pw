@@ -1,6 +1,7 @@
 {
-  "version": "1.0.16",
+  "version": "1.0.17",
   "changes": [
+    "PW Account Hub now logs why session checks fail or recovery is skipped, including WebView2 errors and cookie counts.",
     "Fixed PW Account Hub promo scripts losing the selected session or checking the previous page.",
     "PW Account Hub uses native WebView2 settings and stops retrying session checks when PW Online refuses requests.",
     "PW Account Hub now checks the account when recovering encrypted session backups, respects sign-out and reports profile damage.",

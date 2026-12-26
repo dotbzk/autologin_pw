@@ -416,6 +416,8 @@ public class WebCoreBrowser : IBrowser
 	{
 		if (!PwNavigationPolicy.IsAllowedUrl(url))
 			throw new ArgumentException("Недопустимый адрес PW Online.");
+		// Native WebView2 callbacks may run outside the initiating execution context.
+		var navigation = Log.CaptureContext();
 		return OnUiAsync(async delegate
 		{
 			await EnsureCoreAndSetBackgroundAsync();
@@ -435,7 +437,12 @@ public class WebCoreBrowser : IBrowser
 					bool success = e.IsSuccess && e.HttpStatusCode is >= 200 and < 400
 						&& PwNavigationPolicy.IsAllowedUrl(core.Source);
 					if (!success)
-						_log.Warn($"Ошибка загрузки при проверке сессии: {e.WebErrorStatus}, HTTP {e.HttpStatusCode}.");
+					{
+						navigation["httpStatus"] = e.HttpStatusCode;
+						navigation["webError"] = e.WebErrorStatus.ToString();
+						navigation["allowedDestination"] = PwNavigationPolicy.IsAllowedUrl(core.Source);
+						_log.Warn($"Ошибка загрузки при проверке сессии: {e.WebErrorStatus}, HTTP {e.HttpStatusCode}.", navigation);
+					}
 					if (e.HttpStatusCode is 403 or 429)
 						completed.TrySetException(new SiteRefusalException(e.HttpStatusCode));
 					else

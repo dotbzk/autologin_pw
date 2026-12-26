@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -70,16 +71,24 @@ public class AccountManager(IBrowser browser) : IAccountManager
 	{
 		await _semaphoreSlim.WaitAsync();
 		SetChanging(true);
+		using var trace = SessionDiagnostics.Begin(accountId, restorePreviousPage ? "переключение" : "скрипт");
+		var timer = Stopwatch.StartNew();
+		string stage = "поиск аккаунта";
 		try
 		{
-			try
+			if (CurrentAccount != null)
 			{
-				await SaveCookies();
+				using var previous = SessionDiagnostics.Begin(CurrentAccount.Id, "перед переключением");
+				try
+				{
+					await SaveCookies();
+				}
+				catch (Exception ex)
+				{
+					_log.Warn("Не удалось проверить предыдущую сессию перед переключением.", SessionDiagnostics.Failure(ex));
+				}
 			}
-			catch (Exception ex)
-			{
-				_log.Warn("Не удалось проверить предыдущую сессию перед переключением: " + ex.GetType().Name);
-			}
+			_log.Info("Начата проверка сессии PW Online.");
 			await using AppDbContext db = new AppDbContext();
 			Account account = await db.Accounts.FindAsync(accountId)
 				?? throw new InvalidOperationException("Аккаунт не найден");
@@ -87,19 +96,28 @@ public class AccountManager(IBrowser browser) : IAccountManager
 			if (!PwNavigationPolicy.IsAllowedUrl(previousUri) || PwNavigationPolicy.IsLogoutUrl(previousUri))
 				previousUri = Home;
 
+			stage = "открытие профиля и проверка входа";
 			if (!await OpenProfileAsync(account, new SessionBackups(account, CookieFolder)))
+			{
+				_log.Warn("Вход в выбранный аккаунт не подтверждён.");
 				return false;
+			}
+			stage = "сохранение сессии";
 			await SaveCookies();
 			account.LastVisit = DateTime.UtcNow;
 			await db.SaveChangesAsync();
+			stage = "возврат на предыдущую страницу";
 			if (restorePreviousPage && previousUri != Home)
 				await browser.NavigateAndWaitAsync(previousUri);
+			stage = "обновление интерфейса";
 			CurrentAccountChanged?.Invoke(account);
+			_log.Info($"Проверка сессии завершена успешно за {timer.ElapsedMilliseconds} мс.");
 			return true;
 		}
 		catch (Exception ex)
 		{
-			_log.Warn("Переключение аккаунта прервано: " + ex.GetType().Name);
+			_log.Warn($"Переключение прервано на этапе «{stage}» через {timer.ElapsedMilliseconds} мс. Ошибка {ex.GetType().Name}.",
+				SessionDiagnostics.Failure(ex));
 			throw;
 		}
 		finally
@@ -117,8 +135,14 @@ public class AccountManager(IBrowser browser) : IAccountManager
 		CurrentAccount = account;
 		_observedLogout = false;
 		AttachToCurrentAccountPropertyChanged();
-		if (browser.CurrentProfileWasCreated && !string.IsNullOrEmpty(account.SiteId))
-			_log.Info("Профиль ранее привязанного аккаунта создан заново.");
+		_log.Info(browser.CurrentProfileWasCreated ? "Создан новый профиль WebView2." : "Открыт существующий профиль WebView2.",
+			new Dictionary<string, object?>
+			{
+				["profileCreated"] = browser.CurrentProfileWasCreated,
+				["accountLinked"] = !string.IsNullOrWhiteSpace(account.SiteId),
+				["signedOut"] = backups.IsSignedOut,
+				["lastVisit"] = account.LastVisit == DateTime.MinValue ? null : account.LastVisit
+			});
 
 		await LoadPageAsync(Home);
 		return await VerifyOrRestoreAsync(account, backups);
@@ -126,7 +150,15 @@ public class AccountManager(IBrowser browser) : IAccountManager
 
 	private async Task LoadPageAsync(string url)
 	{
-		await browser.NavigateAndWaitAsync(url);
+		try
+		{
+			await browser.NavigateAndWaitAsync(url);
+		}
+		catch (Exception ex)
+		{
+			_log.Warn("Главная страница PW Online не загрузилась. Состояние входа неизвестно.", SessionDiagnostics.Failure(ex));
+			throw;
+		}
 		if (!await browser.WaitForElementExistsAsync(".main_menu", 10000))
 		{
 			_log.Warn("На странице PW Online не появилось меню. Проверка авторизации прервана.");
@@ -140,6 +172,7 @@ public class AccountManager(IBrowser browser) : IAccountManager
 	{
 		if (!(await browser.WaitForElementExistsAsync(".auth_h > h2 > a > strong", 1500)))
 		{
+			_log.Info("За 1,5 с на странице не появился элемент с именем аккаунта.");
 			return false;
 		}
 		string text = await GetSiteId();
@@ -148,6 +181,10 @@ public class AccountManager(IBrowser browser) : IAccountManager
 			await Task.Delay(200);
 			text = await GetSiteId();
 		}
+		if (string.IsNullOrWhiteSpace(text))
+			_log.Warn("Элемент аккаунта найден, но имя осталось пустым после повторного чтения.");
+		else if (text != account?.SiteId)
+			_log.Warn("Аккаунт на странице не совпадает с привязкой профиля.");
 		return !string.IsNullOrWhiteSpace(text) && text == account?.SiteId;
 	}
 
@@ -155,6 +192,7 @@ public class AccountManager(IBrowser browser) : IAccountManager
 	{
 		await _semaphoreSlim.WaitAsync();
 		SetChanging(value: true);
+		using var trace = SessionDiagnostics.Begin(CurrentAccount?.Id, "импорт");
 		try
 		{
 			if (CurrentAccount == null)
@@ -169,6 +207,7 @@ public class AccountManager(IBrowser browser) : IAccountManager
 				throw new InvalidOperationException("Браузер не передал cookies авторизации PW.");
 			}
 			Cookie[] previousCookies = await GetPwCookiesAsync();
+			_log.Info("Получены cookies PW Online для импорта.", SessionDiagnostics.Cookies(allowedCookies));
 			try
 			{
 				await browser.ImportCookiesAsync(allowedCookies);
@@ -199,18 +238,22 @@ public class AccountManager(IBrowser browser) : IAccountManager
 				CurrentAccount.LastVisit = account.LastVisit;
 				await db.SaveChangesAsync();
 				await SaveCookies(newLogin: true);
+				_log.Info("Вход после импорта подтверждён.");
 				CurrentAccountChanged?.Invoke(CurrentAccount);
 			}
 			catch (Exception error)
 			{
+				_log.Warn("Импорт сессии прерван. Возврат исходных cookies.", SessionDiagnostics.Failure(error));
 				try
 				{
 					await browser.ReplacePwCookiesAsync(previousCookies);
+					_log.Info("Восстановлены исходные cookies профиля после отмены импорта.");
 					if (error is not SiteRefusalException)
 						await browser.ReloadAsync();
 				}
-				catch
+				catch (Exception rollbackError)
 				{
+					_log.Warn("Не удалось завершить откат импорта.", SessionDiagnostics.Failure(rollbackError));
 				}
 				throw;
 			}
@@ -227,6 +270,7 @@ public class AccountManager(IBrowser browser) : IAccountManager
 		await _semaphoreSlim.WaitAsync();
 		try
 		{
+			using var trace = SessionDiagnostics.Begin(CurrentAccount?.Id, "экспорт");
 			if (CurrentAccount == null)
 			{
 				throw new InvalidOperationException("Перед экспортом браузерной сессии выберите аккаунт в PW Hub.");
@@ -255,6 +299,7 @@ public class AccountManager(IBrowser browser) : IAccountManager
 		await _semaphoreSlim.WaitAsync();
 		try
 		{
+			using var trace = SessionDiagnostics.Begin(CurrentAccount?.Id, "сохранение при выходе");
 			await SaveCookies();
 		}
 		finally
@@ -307,6 +352,7 @@ public class AccountManager(IBrowser browser) : IAccountManager
 		if (CurrentAccount == null)
 			return;
 		_observedLogout = false;
+		using var trace = SessionDiagnostics.Begin(CurrentAccount.Id, "ручной выход");
 		new SessionBackups(CurrentAccount, CookieFolder).MarkSignedOut();
 	}
 
@@ -317,6 +363,7 @@ public class AccountManager(IBrowser browser) : IAccountManager
 		await _semaphoreSlim.WaitAsync();
 		try
 		{
+			using var trace = SessionDiagnostics.Begin(account.Id, "переход");
 			if (!ReferenceEquals(CurrentAccount, account) || !PwNavigationPolicy.IsAllowedUrl(browser.Source?.AbsoluteUri))
 				return;
 			string siteId = await GetSiteId();
@@ -329,12 +376,24 @@ public class AccountManager(IBrowser browser) : IAccountManager
 			if (backups.IsSignedOut && string.IsNullOrWhiteSpace(siteId))
 			{
 				_observedLogout = true;
+				_log.Info("Подтверждён ручной выход. Копии сессии не применяются.");
 				return;
 			}
-			if (PwNavigationPolicy.IsLogoutUrl(browser.Source?.AbsoluteUri)
-				|| !await browser.ElementExistsAsync(".main_menu")
-				|| await browser.ExecuteScriptAsync("Array.from(document.querySelectorAll('input[type=password],iframe[src*=captcha]')).some(e => e.getClientRects().length > 0)") == "true")
+			if (PwNavigationPolicy.IsLogoutUrl(browser.Source?.AbsoluteUri))
+			{
+				_log.Info("Восстановление пропущено на странице выхода.");
 				return;
+			}
+			if (!await browser.ElementExistsAsync(".main_menu"))
+			{
+				_log.Info("Меню PW Online отсутствует. Проверка после перехода пропущена.");
+				return;
+			}
+			if (await browser.ExecuteScriptAsync("Array.from(document.querySelectorAll('input[type=password],iframe[src*=captcha]')).some(e => e.getClientRects().length > 0)") == "true")
+			{
+				_log.Info("Отображается форма ввода пароля или капча. Автовосстановление пропущено.");
+				return;
+			}
 			SetChanging(true);
 			if (await VerifyOrRestoreAsync(account, backups))
 				await SaveCookies(newLogin: _observedLogout);
@@ -351,7 +410,10 @@ public class AccountManager(IBrowser browser) : IAccountManager
 	{
 		Uri initialPage = browser.Source;
 		if (await IsAuthorizedAsync(account))
+		{
+			_log.Info("Вход подтверждён в текущем профиле без восстановления.");
 			return true;
+		}
 		if (!string.IsNullOrWhiteSpace(await GetSiteId()))
 		{
 			_log.Warn("На странице обнаружен другой аккаунт. Восстановление пропущено.");
@@ -369,12 +431,15 @@ public class AccountManager(IBrowser browser) : IAccountManager
 			return false;
 		}
 		if (_retryAfter.TryGetValue(account.Id, out DateTime retry) && retry > DateTime.UtcNow)
+		{
+			_log.Info($"Повторное восстановление отложено до {retry:HH:mm:ss} UTC.");
 			return false;
+		}
 
 		Cookie[] original = await GetPwCookiesAsync();
 		_log.Warn(original.Length == 0
 			? "Авторизация отсутствует. В профиле нет cookies PW Online."
-			: "Cookies присутствуют, но сайт не подтвердил авторизацию.");
+			: "Cookies присутствуют, но сайт не подтвердил авторизацию.", SessionDiagnostics.Cookies(original));
 		var candidates = await Task.Run(backups.Candidates);
 		if (candidates.Count == 0)
 		{
@@ -382,7 +447,10 @@ public class AccountManager(IBrowser browser) : IAccountManager
 			return false;
 		}
 		if (initialPage != browser.Source || !await browser.ElementExistsAsync(".main_menu"))
+		{
+			_log.Info("Страница сменилась или меню исчезло. Копии не применялись.");
 			return false;
+		}
 		_retryAfter[account.Id] = DateTime.UtcNow.AddMinutes(2);
 		bool accepted = false;
 		bool changed = false;
@@ -392,8 +460,12 @@ public class AccountManager(IBrowser browser) : IAccountManager
 			for (int index = 0; index < candidates.Count; index++)
 			{
 				if (backups.IsSignedOut || !string.IsNullOrWhiteSpace(await GetSiteId()))
+				{
+					_log.Info("Перебор копий остановлен. Состояние входа изменилось.");
 					break;
-				_log.Info($"Проверка копии сессии {index + 1} из {candidates.Count}.");
+				}
+				using var attempt = Log.BeginScope(new Dictionary<string, object?> { ["attempt"] = index + 1 });
+				_log.Info($"Проверка копии сессии {index + 1} из {candidates.Count}.", SessionDiagnostics.Cookies(candidates[index]));
 				changed = true;
 				try
 				{
@@ -406,7 +478,10 @@ public class AccountManager(IBrowser browser) : IAccountManager
 				}
 				await LoadPageAsync(Home);
 				if (backups.IsSignedOut)
+				{
+					_log.Info("Восстановление остановлено после ручного выхода.");
 					break;
+				}
 				if (await IsAuthorizedAsync(account))
 				{
 					accepted = true;
@@ -453,11 +528,19 @@ public class AccountManager(IBrowser browser) : IAccountManager
 	private async Task SaveCookies(bool newLogin = false)
 	{
 		Account account = CurrentAccount;
-		if (string.IsNullOrWhiteSpace(account?.SiteId) || await GetSiteId() != account.SiteId)
+		if (string.IsNullOrWhiteSpace(account?.SiteId))
 			return;
+		if (await GetSiteId() != account.SiteId)
+		{
+			_log.Info("Копия не обновлена. Аккаунт на странице не подтверждён.");
+			return;
+		}
 		Cookie[] cookies = await GetPwCookiesAsync();
 		if (cookies.Length == 0 || await GetSiteId() != account.SiteId)
+		{
+			_log.Warn(cookies.Length == 0 ? "Для сохранения нет cookies PW Online." : "Аккаунт сменился во время чтения cookies. Копия не обновлена.");
 			return;
+		}
 		var backups = new SessionBackups(account, CookieFolder);
 		await Task.Run(() => backups.Save(cookies, newLogin));
 		_retryAfter.Remove(account.Id);

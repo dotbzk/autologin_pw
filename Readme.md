@@ -193,6 +193,15 @@ the same account profile. The PW Hub JSONL log records the failed process kind,
 reason, exit code, WebView2 Runtime version, crash-report directory and each
 recovery attempt without recording account names, IDs, cookies or page URLs.
 
+For sign-in problems, open `PwHub\logs\YYYY-MM-DD.jsonl` for the UTC date
+of the incident. If the installation folder is read-only, look under
+`%LOCALAPPDATA%\GameToolsHub\PwHub\logs`. No debug flag is required.
+Use `context.profile` to follow one profile across restarts and
+`context.checkId` to group messages from a single check. The session entries
+show the operation, HTTP and WebView2 errors, backup attempts, aggregate cookie
+counts and reasons for skipping recovery. A failed page load leaves sign-in
+status unknown. Only the site can confirm why it revoked a session.
+
 The release bundle includes the `PwHubBrowserExtension` directory. Load this
 directory as an unpacked extension in Chrome or Edge to transfer an account
 session in either direction:

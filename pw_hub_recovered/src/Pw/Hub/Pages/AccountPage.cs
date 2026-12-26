@@ -678,8 +678,10 @@ public class AccountPage : UserControl, IWebViewHost, INotifyPropertyChanged, IC
 		IsNoAccountOverlayVisible = false;
 		if (!e.IsSuccess || e.HttpStatusCode is < 200 or >= 400)
 		{
+			using var trace = SessionDiagnostics.Begin(account.Id, "загрузка страницы");
 			Pw.Hub.Infrastructure.Logging.Log.For<AccountPage>().Warn(
-				$"Проверка сессии пропущена. Ошибка загрузки: {e.WebErrorStatus}, HTTP {e.HttpStatusCode}.");
+				$"Проверка сессии пропущена. Ошибка загрузки: {e.WebErrorStatus}, HTTP {e.HttpStatusCode}.",
+				new Dictionary<string, object?> { ["httpStatus"] = e.HttpStatusCode, ["webError"] = e.WebErrorStatus.ToString() });
 			return;
 		}
 		bool switching = AccountManager.IsChanging;
@@ -718,6 +720,7 @@ public class AccountPage : UserControl, IWebViewHost, INotifyPropertyChanged, IC
 			}
 			if (!string.IsNullOrWhiteSpace(account.SiteId) && account.SiteId != siteId)
 			{
+				using var trace = SessionDiagnostics.Begin(account.Id, "переход");
 				Pw.Hub.Infrastructure.Logging.Log.For<AccountPage>().Warn(
 					"На сайте открыт другой аккаунт. Копии сессии оставлены без изменений.");
 				return;
@@ -749,8 +752,9 @@ public class AccountPage : UserControl, IWebViewHost, INotifyPropertyChanged, IC
 		}
 		catch (Exception ex)
 		{
+			using var trace = SessionDiagnostics.Begin(account.Id, "переход");
 			Pw.Hub.Infrastructure.Logging.Log.For<AccountPage>().Warn(
-				"Не удалось проверить сессию после перехода: " + ex.GetType().Name);
+				"Не удалось проверить сессию после перехода: " + ex.GetType().Name, SessionDiagnostics.Failure(ex));
 		}
 	}
 

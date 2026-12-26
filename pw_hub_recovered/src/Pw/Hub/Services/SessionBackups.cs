@@ -84,7 +84,7 @@ internal sealed class SessionBackups
 		}
 		catch (Exception ex) when (IsStorageError(ex))
 		{
-			Log.Warn("Копия сессии повреждена или недоступна: " + ex.GetType().Name);
+			Log.Warn("Копия сессии повреждена или недоступна: " + ex.GetType().Name, SessionDiagnostics.Failure(ex));
 			return Array.Empty<Cookie>();
 		}
 	}
@@ -105,8 +105,10 @@ internal sealed class SessionBackups
 				{
 					Cookie[] saved = Read(path);
 					var cookies = saved.Where(c => c.IsSession || c.Expires.ToUniversalTime() > DateTime.UtcNow).ToArray();
-					if (cookies.Length < saved.Length)
-						Log.Info($"Пропущены cookies с истёкшим сроком действия: {saved.Length - cookies.Length}.");
+					var details = SessionDiagnostics.Cookies(saved);
+					details["legacy"] = path == _legacy;
+					details["usableCookies"] = cookies.Length;
+					Log.Info($"Копия сессии проверена. Пригодно cookies: {cookies.Length} из {saved.Length}.", details);
 					if (cookies.Length > 0)
 						result.Add(cookies);
 					else
@@ -125,8 +127,13 @@ internal sealed class SessionBackups
 	{
 		lock (Gate)
 		{
-			if (cookies.Length == 0 || (IsSignedOut && !newLogin))
+			if (cookies.Length == 0)
 				return;
+			if (IsSignedOut && !newLogin)
+			{
+				Log.Info("Запись копии пропущена из-за отметки о ручном выходе.");
+				return;
+			}
 			try
 			{
 				Directory.CreateDirectory(_folder);
@@ -145,6 +152,7 @@ internal sealed class SessionBackups
 					{
 						File.WriteAllBytes(temp, encrypted);
 						File.Move(temp, target);
+						Log.Info("Записана зашифрованная копия сессии.", SessionDiagnostics.Cookies(cookies));
 						if (duplicate != null)
 							File.Delete(duplicate);
 					}
@@ -157,13 +165,14 @@ internal sealed class SessionBackups
 				{
 					File.Delete(_marker);
 					SignedOut.Remove(_folder);
+					Log.Info("Новый вход подтверждён. Автовосстановление снова включено.");
 				}
 				foreach (string old in History().Skip(Limit))
 					File.Delete(old);
 			}
 			catch (Exception ex) when (IsStorageError(ex))
 			{
-				Log.Warn("Не удалось обновить историю сессий: " + ex.GetType().Name);
+				Log.Warn("Не удалось обновить историю сессий: " + ex.GetType().Name, SessionDiagnostics.Failure(ex));
 			}
 		}
 	}
