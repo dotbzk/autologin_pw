@@ -17,6 +17,7 @@ public class AuthService
 	private readonly DispatcherTimer _dispatcherTimer;
 
 	private bool _running;
+	private DateTime _resumeAfterUtc;
 
 	public AuthService()
 	{
@@ -30,7 +31,7 @@ public class AuthService
 
 	public async Task CheckAccounts(bool ignoreVisibility = false)
 	{
-		if (_running)
+		if (_running || (!ignoreVisibility && DateTime.UtcNow < _resumeAfterUtc))
 		{
 			return;
 		}
@@ -60,6 +61,8 @@ public class AuthService
 			IAccountManager manager = mainWindow2.AccountPage.AccountManager;
 			foreach (Account account in list)
 			{
+				if (!ignoreVisibility && mainWindow2.IsVisible)
+					return;
 				try
 				{
 					await manager.ChangeAccountAsync(account.Id);
@@ -68,6 +71,14 @@ public class AuthService
 						reAuthorized.Add(account);
 						continue;
 					}
+				}
+				catch (SiteRefusalException ex)
+				{
+					_resumeAfterUtc = DateTime.UtcNow.AddMinutes(30);
+					string reason = $"{ex.Message} Фоновая проверка приостановлена на 30 минут.";
+					Infrastructure.Logging.Log.For<AuthService>().Warn(reason);
+					app.NotifyIcon.ShowBalloonTip(5, "Проверка авторизации", reason, ToolTipIcon.Warning);
+					return;
 				}
 				catch (Exception ex)
 				{

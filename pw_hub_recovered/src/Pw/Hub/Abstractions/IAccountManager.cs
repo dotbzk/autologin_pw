@@ -20,6 +20,8 @@ public interface IAccountManager
 
 	Task ChangeAccountAsync(string accountId);
 
+	Task<bool> SwitchForScriptAsync(string accountId);
+
 	Task ImportBrowserSessionAsync(Cookie[] cookies);
 
 	Task<Cookie[]> ExportBrowserSessionAsync(string accountId);

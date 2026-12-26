@@ -27,6 +27,8 @@ internal static class SessionRecoveryChecks
 			CheckProfile(root);
 			CheckBackups(root);
 			await CheckRecovery(root);
+			await CheckScriptProfile(root);
+			CheckPromoScripts();
 			Assert(PwNavigationPolicy.IsLogoutUrl("https://pwonline.ru/?do=logout"), "logout query");
 			Assert(PwNavigationPolicy.IsLogoutUrl("https://pwonline.ru/logout.php"), "logout path");
 			Assert(!PwNavigationPolicy.IsLogoutUrl("https://pwonline.ru/?next=logout"), "unrelated query");
@@ -127,16 +129,100 @@ internal static class SessionRecoveryChecks
 		{
 			Assert(browser.Writes.SequenceEqual(new[] { "other", "original" }), "rollback on network failure");
 		}
+		foreach (int status in new[] { 403, 429 })
+		{
+			browser = new FakeBrowser { Refusal = status };
+			try
+			{
+				await new AccountManager(browser).VerifyOrRestoreAsync(account, backups);
+				throw new Exception("Site refusal ignored");
+			}
+			catch (SiteRefusalException ex)
+			{
+				Assert(ex.Status == status && browser.Requests == 1, "no retry after refusal");
+				Assert(browser.Writes.SequenceEqual(new[] { "other", "original" }), "restore profile on refusal");
+			}
+		}
 		backups.MarkSignedOut();
 		browser = new FakeBrowser();
 		Assert(!await new AccountManager(browser).VerifyOrRestoreAsync(account, backups)
 			&& browser.Writes.Count == 0, "no automatic sign-in after logout");
 	}
 
+	private static async Task CheckScriptProfile(string root)
+	{
+		var account = new Account { SiteId = "expected" };
+		var browser = new FakeBrowser();
+		var manager = new AccountManager(browser);
+		foreach (string siteId in new[] { "expected", "other", "" })
+		{
+			browser.ProfileSiteId = siteId;
+			bool verified = await manager.OpenProfileAsync(account, new SessionBackups(account, root));
+			Assert(verified == (siteId == account.SiteId), "only accept the requested account");
+			Assert(browser.ProfileId == account.Id && browser.Writes.Count == 0, "reuse persistent profile");
+		}
+	}
+
+	private static void CheckPromoScripts()
+	{
+		foreach (string script in new[] { "apply_promo_code.lua", "apply_promo_code_parallel.lua" })
+		foreach (var (verified, loaded) in new[] { (false, false), (true, false), (true, true) })
+		{
+			using var lua = new NLua.Lua();
+			lua.State.Encoding = System.Text.Encoding.UTF8;
+			lua["verified"] = verified;
+			lua["loaded"] = loaded;
+			lua.DoString("""
+				args = { Accounts = {{Id='test'}}, PromoCode='TEST', ['промокод']='TEST' }
+				queue, changes, visits, waits = {}, 0, 0, 0
+				function later(cb, value) table.insert(queue, function() cb(value) end) end
+				function DelayCb(ms, cb) later(cb, true) end
+				function Print() end
+				function ReportProgressMsg() end
+				function Complete() done = true end
+				function Account_GetAccountsCb(cb) later(cb, args.Accounts) end
+				function Account_ChangeAccountCb(id, cb)
+				  assert(id == 'test')
+				  changes = changes + 1
+				  later(cb, verified)
+				end
+				function Browser_NavigateCb(url, cb)
+				  assert(url == 'https://pwonline.ru/pin.php' or url == 'https://pwonline.ru/pin/TEST')
+				  visits = visits + 1
+				  later(cb, loaded)
+				end
+				function Browser_WaitForElementCb(sel, ms, cb)
+				  assert(sel == '.pin_input > input' or sel == '.pin_code_input')
+				  waits = waits + 1
+				  later(cb, false)
+				end
+				function BrowserV2_Create(opts, cb) later(cb, 1) end
+				function BrowserV2_Close(h, cb) later(cb, true) end
+				function BrowserV2_ChangeAccount(h, ...) Account_ChangeAccountCb(...) end
+				function BrowserV2_Navigate(h, ...) Browser_NavigateCb(...) end
+				function BrowserV2_WaitForElement(h, ...) Browser_WaitForElementCb(...) end
+				""");
+			lua.DoString(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Scripts", script)));
+			lua.DoString("""
+				for i=1,30 do
+				  if #queue == 0 then break end
+				  table.remove(queue, 1)()
+				end
+				assert(done and changes == 1)
+				assert(visits == (verified and 1 or 0))
+				assert(waits == (verified and loaded and 1 or 0))
+				""");
+		}
+	}
+
 	private sealed class FakeBrowser : IBrowser
 	{
 		private string _siteId = "";
+		public string ProfileId;
+		public string ProfileSiteId;
 		public bool FailOnce;
+		public int Refusal;
+		public int Requests;
 		public readonly List<string> Writes = new();
 		public Uri Source => new("https://pwonline.ru/");
 		public bool CurrentProfileWasCreated => false;
@@ -151,19 +237,25 @@ internal static class SessionRecoveryChecks
 		}
 		public Task NavigateAndWaitAsync(string url)
 		{
+			Requests++;
+			if (Refusal != 0)
+				throw new SiteRefusalException(Refusal);
 			if (FailOnce)
 			{
 				FailOnce = false;
 				throw new IOException();
 			}
-			_siteId = Writes.Last() is "guest" or "original" ? "" : Writes.Last();
+			_siteId = Writes.Count == 0 ? ProfileSiteId : Writes.Last() is "guest" or "original" ? "" : Writes.Last();
 			return Task.CompletedTask;
 		}
 		public Task NavigateAsync(string url) => throw new NotSupportedException();
 		public Task ReloadAsync() => throw new NotSupportedException();
 		public Task ImportCookiesAsync(Cookie[] cookies) => throw new NotSupportedException();
 		public Task CreateNewSessionAsync(BrowserSessionIsolationMode? overrideMode, string? persistentProfileId)
-			=> throw new NotSupportedException();
-		public Task ApplyAntiDetectAsync(FingerprintProfile profile) => throw new NotSupportedException();
+		{
+			Assert(overrideMode == BrowserSessionIsolationMode.SeparateProfile, "separate account profile");
+			ProfileId = persistentProfileId;
+			return Task.CompletedTask;
+		}
 	}
 }

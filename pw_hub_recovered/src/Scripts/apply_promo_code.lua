@@ -49,11 +49,20 @@ local function processAccountAt(accounts, index)
   if Print ~= nil then Print(string.format("[%d/%d] %s", index, total_accounts > 0 and total_accounts or #accounts, accName)) end
 
   -- 1) Switch to the account.
-  Account_ChangeAccountCb(tostring(id), function(_)
+  local function skip(reason)
+    failed = failed + 1
+    local msg = accName .. ": " .. reason
+    table.insert(messages, msg)
+    if Print then Print(msg) end
+    DelayCb(1000, function() processAccountAt(accounts, index + 1) end)
+  end
+  Account_ChangeAccountCb(tostring(id), function(verified)
+    if not verified then return skip("не удалось подтвердить вход в аккаунт") end
     -- 2) Open the promo-code page.
-    Browser_NavigateCb("https://pwonline.ru/pin.php", function(_)
+    Browser_NavigateCb("https://pwonline.ru/pin.php", function(loaded)
+      if not loaded then return skip("не удалось открыть страницу активации") end
       -- 3) Wait for the input field.
-      Browser_WaitForElementCb(".pin_input > input", 2000, function(ok)
+      Browser_WaitForElementCb(".pin_input > input", 10000, function(ok)
         if not ok then
           local msg = accName .. ": не найдена форма ввода"
           table.insert(messages, msg)

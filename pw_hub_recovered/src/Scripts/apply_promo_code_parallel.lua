@@ -4,7 +4,7 @@
 local Pfx
 local safeLen, toAccountId, normalizeAccounts
 local await, aCreate, aClose, aNav, aWait, aExists, aExec, aChange
-local ensureAuthorized, processAccount, groupMain, startGroup
+local processAccount, groupMain, startGroup
 -- Account names
 local nameById, seedNamesFromArgs, nameOf
 -- Progress reporting
@@ -92,18 +92,14 @@ aDelay=function(timeMs) return await(function(k) DelayCb(timeMs,function() k(tru
 _reported = false
 TryFinish = function() if _reported then return end _reported = true DelayCb(0, function() Complete('ok') end) end
 
--- Check whether the browser session is authorized.
-ensureAuthorized = function(handle) aNav(handle,'https://pwonline.ru/'); return aWait(handle,'.main_menu',30000) end
-
 -- Apply the promo code to one account.
 processAccount = function(handle, accountId, promoCode)
-  if not aChange(handle, accountId) then return { status='ошибка', error='не удалось сменить аккаунт' } end
-  if not ensureAuthorized(handle) then aChange(handle, accountId); if not ensureAuthorized(handle) then return { status='ошибка', error='не авторизован (таймаут)' } end end
+  if not aChange(handle, accountId) then return { status='ошибка', error='не удалось подтвердить вход в аккаунт' } end
   local url='https://pwonline.ru/pin/'..promoCode
-  aNav(handle, url)
+  if not aNav(handle, url) then return { status='ошибка', error='не удалось открыть страницу активации' } end
   if not aWait(handle, '.pin_code_input', 30000) then return { status='ошибка', error='кнопка .pin_code_input не найдена (таймаут)' } end
   local r1=tostring(aExec(handle, JS_CLICK_PIN_PRIMARY) or '')
-  if r1~='pin_clicked' then aExec(handle, JS_CLICK_PIN_FALLBACK) end
+  if r1~='submit_clicked' then return { status='ошибка', error='кнопка активации не найдена' } end
   aExec(handle, JS_WAIT_READY)
   await(function(k) DelayCb(700, function() k(true) end) end)
   local is503=tostring(aExec(handle, JS_IS_503) or ''):lower()

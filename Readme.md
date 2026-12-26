@@ -178,6 +178,12 @@ shows these paths when it detects an early PW Account Hub exit.
 ## Transfer a PW Online browser session
 
 PW Account Hub uses a persistent, isolated WebView2 profile for each account.
+Both Lua account-switch callbacks use that profile and report success only
+after PW Online confirms the selected account. The bundled promo scripts
+wait for the activation page to load before looking for the form.
+It uses the browser's native settings. If PW Online returns HTTP 403 or 429
+during a batch check, the check stops and automatic checks pause for 30 minutes.
+The account's sign-in status remains unconfirmed.
 Cookies, DOM storage and other browser state remain available across account
 switches and application restarts. Profiles are stored under
 `%LOCALAPPDATA%\GameToolsHub\PwHub\Profiles` and are not removed by application

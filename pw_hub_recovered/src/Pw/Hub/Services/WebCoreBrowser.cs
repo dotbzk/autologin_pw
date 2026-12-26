@@ -1,14 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
-using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Encodings.Web;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -20,6 +17,12 @@ using Pw.Hub.Infrastructure.Logging;
 using Pw.Hub.Models;
 
 namespace Pw.Hub.Services;
+
+internal sealed class SiteRefusalException(int status) :
+	IOException($"PW Online отклонил запрос (HTTP {status}). Авторизация не проверена.")
+{
+	public int Status { get; } = status;
+}
 
 public class WebCoreBrowser : IBrowser
 {
@@ -433,7 +436,10 @@ public class WebCoreBrowser : IBrowser
 						&& PwNavigationPolicy.IsAllowedUrl(core.Source);
 					if (!success)
 						_log.Warn($"Ошибка загрузки при проверке сессии: {e.WebErrorStatus}, HTTP {e.HttpStatusCode}.");
-					completed.TrySetResult(success);
+					if (e.HttpStatusCode is 403 or 429)
+						completed.TrySetException(new SiteRefusalException(e.HttpStatusCode));
+					else
+						completed.TrySetResult(success);
 				}
 			}
 			core.NavigationStarting += Started;
@@ -617,89 +623,6 @@ public class WebCoreBrowser : IBrowser
 			if (!oldProfileIsPersistent && !string.IsNullOrWhiteSpace(oldDir))
 			{
 				_ = TryDeleteDirWithRetries(oldDir);
-			}
-		});
-	}
-
-	public async Task ApplyAntiDetectAsync(FingerprintProfile profile)
-	{
-		if (profile == null)
-		{
-			return;
-		}
-		await OnUiAsync(async delegate
-		{
-			await EnsureCoreAndSetBackgroundAsync();
-			try
-			{
-				_webView.CoreWebView2.Settings.UserAgent = profile.UserAgent;
-			}
-			catch
-			{
-			}
-			string value = string.Join(",", profile.Languages.Select((string l) => "\"" + l + "\""));
-			int timezoneOffsetMinutes = profile.TimezoneOffsetMinutes;
-			int hardwareConcurrency = profile.HardwareConcurrency;
-			double deviceMemory = profile.DeviceMemory;
-			int screenWidth = profile.ScreenWidth;
-			int screenHeight = profile.ScreenHeight;
-			int colorDepth = profile.ColorDepth;
-			string value2 = profile.Platform ?? "Win32";
-			string value3 = profile.Vendor ?? "Google Inc.";
-			string value4 = profile.VendorSub ?? string.Empty;
-			string value5 = profile.Product ?? "Gecko";
-			string value6 = profile.ProductSub ?? "20030107";
-			string value7 = profile.WebglVendor ?? "ANGLE (Intel)";
-			string value8 = profile.WebglRenderer ?? "ANGLE (Intel, Intel(R) UHD Graphics)";
-			double canvasNoise = profile.CanvasNoise;
-			DefaultInterpolatedStringHandler defaultInterpolatedStringHandler = new DefaultInterpolatedStringHandler(2999, 19);
-			defaultInterpolatedStringHandler.AppendLiteral("\r\n(function() {\r\n  try {\r\n    const define = (obj, prop, val) => {\r\n      try { Object.defineProperty(obj, prop, { get: () => val, configurable: true }); } catch {}\r\n    };\r\n\r\n    // navigator spoof\r\n    const nav = navigator;\r\n    define(nav, 'platform', '");
-			defaultInterpolatedStringHandler.AppendFormatted(value2);
-			defaultInterpolatedStringHandler.AppendLiteral("');\r\n    define(nav, 'vendor', '");
-			defaultInterpolatedStringHandler.AppendFormatted(value3);
-			defaultInterpolatedStringHandler.AppendLiteral("');\r\n    define(nav, 'vendorSub', '");
-			defaultInterpolatedStringHandler.AppendFormatted(value4);
-			defaultInterpolatedStringHandler.AppendLiteral("');\r\n    define(nav, 'product', '");
-			defaultInterpolatedStringHandler.AppendFormatted(value5);
-			defaultInterpolatedStringHandler.AppendLiteral("');\r\n    define(nav, 'productSub', '");
-			defaultInterpolatedStringHandler.AppendFormatted(value6);
-			defaultInterpolatedStringHandler.AppendLiteral("');\r\n    define(nav, 'hardwareConcurrency', ");
-			defaultInterpolatedStringHandler.AppendFormatted(hardwareConcurrency);
-			defaultInterpolatedStringHandler.AppendLiteral(");\r\n    define(nav, 'deviceMemory', ");
-			defaultInterpolatedStringHandler.AppendFormatted(deviceMemory);
-			defaultInterpolatedStringHandler.AppendLiteral(");\r\n    define(nav, 'language', ");
-			List<string> languages = profile.Languages;
-			defaultInterpolatedStringHandler.AppendFormatted((languages != null && languages.Count > 0) ? ("'" + profile.Languages[0] + "'") : "'en-US'");
-			defaultInterpolatedStringHandler.AppendLiteral(");\r\n    Object.defineProperty(nav, 'languages', { get: () => [");
-			defaultInterpolatedStringHandler.AppendFormatted(value);
-			defaultInterpolatedStringHandler.AppendLiteral("], configurable: true });\r\n    define(nav, 'userAgent', '");
-			defaultInterpolatedStringHandler.AppendFormatted(JavaScriptEncoder.Default.Encode(profile.UserAgent ?? "Mozilla/5.0"));
-			defaultInterpolatedStringHandler.AppendLiteral("');\r\n\r\n    // screen spoof\r\n    const scr = screen;\r\n    define(scr, 'width', ");
-			defaultInterpolatedStringHandler.AppendFormatted(screenWidth);
-			defaultInterpolatedStringHandler.AppendLiteral(");\r\n    define(scr, 'height', ");
-			defaultInterpolatedStringHandler.AppendFormatted(screenHeight);
-			defaultInterpolatedStringHandler.AppendLiteral(");\r\n    define(scr, 'availWidth', ");
-			defaultInterpolatedStringHandler.AppendFormatted(screenWidth);
-			defaultInterpolatedStringHandler.AppendLiteral(");\r\n    define(scr, 'availHeight', ");
-			defaultInterpolatedStringHandler.AppendFormatted(screenHeight - 40);
-			defaultInterpolatedStringHandler.AppendLiteral(");\r\n    define(scr, 'colorDepth', ");
-			defaultInterpolatedStringHandler.AppendFormatted(colorDepth);
-			defaultInterpolatedStringHandler.AppendLiteral(");\r\n\r\n    // timezone spoof\r\n    const _Date = Date;\r\n    const RealDate = _Date;\r\n    function ZonedDate(...args) { return new RealDate(...args); }\r\n    ZonedDate.prototype = RealDate.prototype;\r\n    ZonedDate.UTC = RealDate.UTC;\r\n    ZonedDate.parse = RealDate.parse;\r\n    ZonedDate.now = RealDate.now;\r\n    RealDate.prototype.getTimezoneOffset = function() { return ");
-			defaultInterpolatedStringHandler.AppendFormatted(timezoneOffsetMinutes);
-			defaultInterpolatedStringHandler.AppendLiteral("; };\r\n    window.Date = ZonedDate;\r\n\r\n    // Intl spoof\r\n    const _rdto = Intl.DateTimeFormat.prototype.resolvedOptions;\r\n    Intl.DateTimeFormat.prototype.resolvedOptions = function(...args) {\r\n      const o = _rdto.apply(this, args);\r\n      try { o.timeZone = undefined; } catch {}\r\n      return o;\r\n    };\r\n\r\n    // Canvas noise\r\n    const addNoise = (canvas, ctx) => {\r\n      try {\r\n        const w = canvas.width, h = canvas.height;\r\n        const imgData = ctx.getImageData(0,0,w,h);\r\n        const d = imgData.data;\r\n        const n = ");
-			defaultInterpolatedStringHandler.AppendFormatted(canvasNoise.ToString(CultureInfo.InvariantCulture));
-			defaultInterpolatedStringHandler.AppendLiteral(";\r\n        for (let i=0;i<d.length;i+=4) {\r\n          d[i]   = Math.min(255, Math.max(0, d[i]   + (Math.random()-0.5)*n*10));\r\n          d[i+1] = Math.min(255, Math.max(0, d[i+1] + (Math.random()-0.5)*n*10));\r\n          d[i+2] = Math.min(255, Math.max(0, d[i+2] + (Math.random()-0.5)*n*10));\r\n        }\r\n        ctx.putImageData(imgData,0,0);\r\n      } catch {}\r\n    };\r\n    ['toDataURL','toBlob'].forEach(fn => {\r\n      try {\r\n        const orig = HTMLCanvasElement.prototype[fn];\r\n        HTMLCanvasElement.prototype[fn] = function(...args) {\r\n          const ctx = this.getContext('2d');\r\n          if (ctx) addNoise(this, ctx);\r\n          return orig.apply(this, args);\r\n        };\r\n      } catch {}\r\n    });\r\n\r\n    // WebGL spoof\r\n    const spoofGL = (proto) => {\r\n      if (!proto) return;\r\n      try {\r\n        const origParam = proto.getParameter;\r\n        proto.getParameter = function(param) {\r\n          if (param === 37445) return '");
-			defaultInterpolatedStringHandler.AppendFormatted(value7);
-			defaultInterpolatedStringHandler.AppendLiteral("'; // UNMASKED_VENDOR_WEBGL\r\n          if (param === 37446) return '");
-			defaultInterpolatedStringHandler.AppendFormatted(value8);
-			defaultInterpolatedStringHandler.AppendLiteral("'; // UNMASKED_RENDERER_WEBGL\r\n          return origParam.apply(this, arguments);\r\n        };\r\n      } catch {}\r\n    };\r\n    spoofGL(WebGLRenderingContext?.prototype);\r\n    spoofGL(WebGL2RenderingContext?.prototype);\r\n\r\n  } catch {}\r\n})();\r\n");
-			string javaScript = defaultInterpolatedStringHandler.ToStringAndClear();
-			try
-			{
-				await _webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(javaScript);
-			}
-			catch
-			{
 			}
 		});
 	}

@@ -1,6 +1,8 @@
 {
-  "version": "1.0.12",
+  "version": "1.0.13",
   "changes": [
+    "Use persistent account profiles for Lua scripts and wait for verified sign-in and page loading in both promo scripts.",
+    "Use native WebView2 browser settings and pause background account checks for 30 minutes after HTTP 403 or 429.",
     "Keep three encrypted PW session backups per account and verify the account before accepting a restored session.",
     "Respect manual sign-out, log session recovery results and flag damaged WebView2 profiles without deleting them.",
     "Open the local workspace without signing in. The module library prompts for credentials only when needed.",

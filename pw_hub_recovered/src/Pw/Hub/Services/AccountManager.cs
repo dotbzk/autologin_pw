@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
 using System.Linq;
-using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.EntityFrameworkCore;
@@ -29,24 +28,15 @@ public class AccountManager(IBrowser browser) : IAccountManager
 
 	private PropertyChangedEventHandler _accountPropertyChangedHandler;
 
-	private const string FingerprintFolder = "Fingerprints";
-
-	private const string FingerprintFileExtension = ".fp.json";
-
 	public Account CurrentAccount { get; private set; }
 
 	public bool IsChanging => _isChanging;
-
-	public Func<Task>? EnsureNewSessionBeforeSwitchAsync { get; set; }
 
 	public event Action<Account> CurrentAccountChanged;
 
 	public event Action<Account> CurrentAccountDataChanged;
 
 	public event Action<bool> CurrentAccountChanging;
-
-	public Task ChangeAccountAsync(string accountId, AccountSwitchOptions opts) =>
-		SwitchAsync(accountId, opts);
 
 	private void SetChanging(bool value)
 	{
@@ -71,9 +61,12 @@ public class AccountManager(IBrowser browser) : IAccountManager
 		return result;
 	}
 
-	public Task ChangeAccountAsync(string accountId) => SwitchAsync(accountId, null);
+	public Task ChangeAccountAsync(string accountId) => SwitchAsync(accountId, restorePreviousPage: true);
 
-	private async Task SwitchAsync(string accountId, AccountSwitchOptions? options)
+	public Task<bool> SwitchForScriptAsync(string accountId) =>
+		SwitchAsync(accountId, restorePreviousPage: false);
+
+	private async Task<bool> SwitchAsync(string accountId, bool restorePreviousPage)
 	{
 		await _semaphoreSlim.WaitAsync();
 		SetChanging(true);
@@ -94,32 +87,15 @@ public class AccountManager(IBrowser browser) : IAccountManager
 			if (!PwNavigationPolicy.IsAllowedUrl(previousUri) || PwNavigationPolicy.IsLogoutUrl(previousUri))
 				previousUri = Home;
 
-			if (options is { CreateFreshSession: true } fresh)
-				await browser.CreateNewSessionAsync(fresh.SessionMode);
-			else if (options.HasValue && EnsureNewSessionBeforeSwitchAsync != null)
-				await EnsureNewSessionBeforeSwitchAsync();
-			else
-				await browser.CreateNewSessionAsync(BrowserSessionIsolationMode.SeparateProfile, account.Id);
-
-			if (CurrentAccount != null && _accountPropertyChangedHandler != null)
-				CurrentAccount.PropertyChanged -= _accountPropertyChangedHandler;
-			CurrentAccount = account;
-			_observedLogout = false;
-			AttachToCurrentAccountPropertyChanged();
-			FingerprintProfile profile = await LoadOrCreateFingerprintAsync(account.Id);
-			await browser.ApplyAntiDetectAsync(profile);
-			if (options is not { CreateFreshSession: true } && browser.CurrentProfileWasCreated && !string.IsNullOrEmpty(account.SiteId))
-				_log.Info("Профиль ранее привязанного аккаунта создан заново.");
-
-			await LoadPageAsync(Home);
-			if (!await VerifyOrRestoreAsync(account, new SessionBackups(account, CookieFolder)))
-				return;
+			if (!await OpenProfileAsync(account, new SessionBackups(account, CookieFolder)))
+				return false;
 			await SaveCookies();
 			account.LastVisit = DateTime.UtcNow;
 			await db.SaveChangesAsync();
-			if (previousUri != Home)
+			if (restorePreviousPage && previousUri != Home)
 				await browser.NavigateAndWaitAsync(previousUri);
 			CurrentAccountChanged?.Invoke(account);
+			return true;
 		}
 		catch (Exception ex)
 		{
@@ -131,6 +107,21 @@ public class AccountManager(IBrowser browser) : IAccountManager
 			SetChanging(false);
 			_semaphoreSlim.Release();
 		}
+	}
+
+	internal async Task<bool> OpenProfileAsync(Account account, SessionBackups backups)
+	{
+		await browser.CreateNewSessionAsync(BrowserSessionIsolationMode.SeparateProfile, account.Id);
+		if (CurrentAccount != null && _accountPropertyChangedHandler != null)
+			CurrentAccount.PropertyChanged -= _accountPropertyChangedHandler;
+		CurrentAccount = account;
+		_observedLogout = false;
+		AttachToCurrentAccountPropertyChanged();
+		if (browser.CurrentProfileWasCreated && !string.IsNullOrEmpty(account.SiteId))
+			_log.Info("Профиль ранее привязанного аккаунта создан заново.");
+
+		await LoadPageAsync(Home);
+		return await VerifyOrRestoreAsync(account, backups);
 	}
 
 	private async Task LoadPageAsync(string url)
@@ -210,12 +201,13 @@ public class AccountManager(IBrowser browser) : IAccountManager
 				await SaveCookies(newLogin: true);
 				CurrentAccountChanged?.Invoke(CurrentAccount);
 			}
-			catch
+			catch (Exception error)
 			{
 				try
 				{
 					await browser.ReplacePwCookiesAsync(previousCookies);
-					await browser.ReloadAsync();
+					if (error is not SiteRefusalException)
+						await browser.ReloadAsync();
 				}
 				catch
 				{
@@ -310,54 +302,6 @@ public class AccountManager(IBrowser browser) : IAccountManager
 		}
 	}
 
-	private string GetFingerprintFilePath(string accountId)
-	{
-		string text = (string.IsNullOrWhiteSpace(accountId) ? "unknown" : accountId.Replace(":", "_").Replace("/", "_"));
-		string result = Path.Combine("Fingerprints", text + ".fp.json");
-		if (!Directory.Exists("Fingerprints"))
-		{
-			Directory.CreateDirectory("Fingerprints");
-		}
-		return result;
-	}
-
-	private async Task<FingerprintProfile> LoadOrCreateFingerprintAsync(string accountId)
-	{
-		_ = 1;
-		try
-		{
-			string fingerprintFilePath = GetFingerprintFilePath(accountId);
-			if (File.Exists(fingerprintFilePath))
-			{
-				try
-				{
-					FingerprintProfile fingerprintProfile = JsonSerializer.Deserialize<FingerprintProfile>(await File.ReadAllTextAsync(fingerprintFilePath), JsonSerializerOptions.Web);
-					if (fingerprintProfile != null)
-					{
-						return fingerprintProfile;
-					}
-				}
-				catch
-				{
-				}
-			}
-			FingerprintProfile created = FingerprintGenerator.Generate();
-			try
-			{
-				string contents = JsonSerializer.Serialize(created, JsonSerializerOptions.Web);
-				await File.WriteAllTextAsync(GetFingerprintFilePath(accountId), contents);
-			}
-			catch
-			{
-			}
-			return created;
-		}
-		catch
-		{
-			return FingerprintGenerator.Generate();
-		}
-	}
-
 	public void MarkSignedOut()
 	{
 		if (CurrentAccount == null)
@@ -442,6 +386,7 @@ public class AccountManager(IBrowser browser) : IAccountManager
 		_retryAfter[account.Id] = DateTime.UtcNow.AddMinutes(2);
 		bool accepted = false;
 		bool changed = false;
+		bool refused = false;
 		try
 		{
 			for (int index = 0; index < candidates.Count; index++)
@@ -477,6 +422,11 @@ public class AccountManager(IBrowser browser) : IAccountManager
 			}
 			return false;
 		}
+		catch (SiteRefusalException)
+		{
+			refused = true;
+			throw;
+		}
 		finally
 		{
 			if (changed && !accepted && !backups.IsSignedOut)
@@ -491,7 +441,8 @@ public class AccountManager(IBrowser browser) : IAccountManager
 					_log.Warn("Не удалось вернуть исходные cookies профиля: " + ex.GetType().Name);
 					throw;
 				}
-				await browser.NavigateAndWaitAsync(Home);
+				if (!refused)
+					await browser.NavigateAndWaitAsync(Home);
 			}
 		}
 	}

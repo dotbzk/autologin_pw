@@ -13,6 +13,7 @@ using System.Windows.Threading;
 using NLua;
 using Pw.Hub.Abstractions;
 using Pw.Hub.Infrastructure;
+using Pw.Hub.Infrastructure.Logging;
 using Pw.Hub.Models;
 using Pw.Hub.Services;
 
@@ -953,99 +954,42 @@ public class LuaIntegration
 	}
 
 	[LuaApiFunction(Name = "Account_ChangeAccountCb", Version = "v1", Category = "Account", Signature = "Account_ChangeAccountCb(accountId, function(ok) ... end)", Description = "Сменить активный аккаунт", Snippet = "Account_ChangeAccountCb(accountId, function(ok)\n    __CURSOR__\nend)")]
-	public void Account_ChangeAccountCb(string accountId, LuaFunction callback)
+	public void Account_ChangeAccountCb(string accountId, LuaFunction callback) =>
+		RunBrowserOperation(() => _accountManager.SwitchForScriptAsync(accountId), callback);
+
+	private async void RunBrowserOperation(Func<Task<bool>> operation, LuaFunction callback)
 	{
 		RunLifetimeTracker.BeginOp(_runId);
-		Task.Run(async delegate
+		try
 		{
-			_ = 2;
+			bool ok;
 			try
 			{
-				try
-				{
-				}
-				catch
-				{
-				}
-				if (_accountManager is AccountManager accountManager)
-				{
-					await accountManager.ChangeAccountAsync(opts: new AccountSwitchOptions(CreateFreshSession: true, BrowserSessionIsolationMode.SeparateProfile), accountId: accountId);
-				}
-				else
-				{
-					if (_browser != null)
-					{
-						try
-						{
-							await _browser.CreateNewSessionAsync(BrowserSessionIsolationMode.SeparateProfile);
-						}
-						catch
-						{
-						}
-					}
-					await _accountManager.ChangeAccountAsync(accountId);
-				}
-				try
-				{
-				}
-				catch
-				{
-				}
-				CallLuaVoid(callback, true);
+				ok = await operation();
 			}
-			catch (Exception)
+			catch (Exception ex)
 			{
-				try
-				{
-				}
-				catch
-				{
-				}
-				try
-				{
-					CallLuaVoid(callback, false);
-				}
-				catch
-				{
-				}
+				Log.For<LuaIntegration>().Warn("Ошибка браузера в скрипте: " + ex.GetType().Name);
+				ok = false;
 			}
-			finally
-			{
-				try
-				{
-					RunLifetimeTracker.EndOp(_runId);
-				}
-				catch
-				{
-				}
-			}
-		});
+			CallLuaVoid(callback, ok);
+		}
+		finally
+		{
+			RunLifetimeTracker.EndOp(_runId);
+		}
+	}
+
+	internal static async Task<bool> NavigateForScriptAsync(IBrowser browser, string url)
+	{
+		await browser.NavigateAndWaitAsync(url);
+		return true;
 	}
 
 	[LuaApiFunction(Name = "Browser_NavigateCb", Version = "v1", Category = "Browser", Signature = "Browser_NavigateCb(url, function() ... end)", Description = "Открыть URL", Snippet = "Browser_NavigateCb(url, function()\n    __CURSOR__\nend)")]
 	public void Browser_NavigateCb(string url, LuaFunction callback)
 	{
-		RunLifetimeTracker.BeginOp(_runId);
-		_browser.NavigateAsync(url).ContinueWith(delegate(Task t)
-		{
-			try
-			{
-				CallLuaVoid(callback, t.IsCompletedSuccessfully);
-			}
-			catch
-			{
-			}
-			finally
-			{
-				try
-				{
-					RunLifetimeTracker.EndOp(_runId);
-				}
-				catch
-				{
-				}
-			}
-		});
+		RunBrowserOperation(() => NavigateForScriptAsync(_browser, url), callback);
 	}
 
 	[LuaApiFunction(Name = "Browser_ReloadCb", Version = "v1", Category = "Browser", Signature = "Browser_ReloadCb(function() ... end)", Description = "Перезагрузить страницу", Snippet = "Browser_ReloadCb(function()\n    __CURSOR__\nend)")]
@@ -1471,27 +1415,7 @@ public class LuaIntegration
 			CallLuaVoid(callback, false);
 			return;
 		}
-		RunLifetimeTracker.BeginOp(_runId);
-		browser.NavigateAsync(url).ContinueWith(delegate(Task t)
-		{
-			try
-			{
-				CallLuaVoid(callback, t.IsCompletedSuccessfully);
-			}
-			catch
-			{
-			}
-			finally
-			{
-				try
-				{
-					RunLifetimeTracker.EndOp(_runId);
-				}
-				catch
-				{
-				}
-			}
-		});
+		RunBrowserOperation(() => NavigateForScriptAsync(browser, url), callback);
 	}
 
 	[LuaApiFunction(Name = "BrowserV2_Reload", Version = "v2", Category = "BrowserV2", Signature = "BrowserV2_Reload(handle, function(ok) ... end)", Description = "Перезагрузить страницу", Snippet = "BrowserV2_Reload(handle, function(ok)\n    __CURSOR__\nend)")]
@@ -1632,27 +1556,7 @@ public class LuaIntegration
 			CallLuaVoid(callback, false);
 			return;
 		}
-		RunLifetimeTracker.BeginOp(_runId);
-		accountManager.ChangeAccountAsync(accountId).ContinueWith(delegate(Task t)
-		{
-			try
-			{
-				CallLuaVoid(callback, t.IsCompletedSuccessfully && t.Exception == null);
-			}
-			catch
-			{
-			}
-			finally
-			{
-				try
-				{
-					RunLifetimeTracker.EndOp(_runId);
-				}
-				catch
-				{
-				}
-			}
-		});
+		RunBrowserOperation(() => accountManager.SwitchForScriptAsync(accountId), callback);
 	}
 
 	[LuaApiFunction(Name = "BrowserV2_GetCurrentAccount", Version = "v2", Category = "BrowserV2", Signature = "BrowserV2_GetCurrentAccount(handle, function(acc) ... end)", Description = "Вернуть Lua‑таблицу текущего аккаунта", Snippet = "BrowserV2_GetCurrentAccount(handle, function(acc)\n    __CURSOR__\nend)")]

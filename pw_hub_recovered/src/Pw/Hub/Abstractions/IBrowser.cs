@@ -29,6 +29,4 @@ public interface IBrowser
 	Task ImportCookiesAsync(Cookie[] cookies);
 
 	Task CreateNewSessionAsync(BrowserSessionIsolationMode? overrideMode = null, string? persistentProfileId = null);
-
-	Task ApplyAntiDetectAsync(FingerprintProfile profile);
 }
